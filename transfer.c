@@ -26,6 +26,7 @@ enum {
     DISCOVERY_TAG_SIZE = 8,
     DISCOVERY_SIZE = DISCOVERY_TAG_SIZE + 8,
     REQUEST_TAG_SIZE = 4,
+    RESULT_REQUEST_SIZE = 8,
     HEADER_SIZE = 28,
     BLOCK_SIZE = 512,
     MAX_GAME_SIZE = 128 * BLOCK_SIZE,
@@ -130,12 +131,8 @@ static bool receive_exact(int fd, void *dest, size_t remaining, uint64_t deadlin
     return remaining == 0;
 }
 
-static void reply(int fd, bool ok, const char *message) {
-    char line[160];
-    size_t remaining = (size_t)snprintf(line, sizeof(line), "%s %.150s\n",
-                                      ok ? "OK" : "ERR", message);
-    const char *next = line;
-    uint64_t deadline = timer_ms_gettime64() + REPLY_MS;
+static bool send_exact(int fd, const void *source, size_t remaining, uint64_t deadline) {
+    const uint8_t *next = source;
     while(remaining && timer_ms_gettime64() < deadline) {
         ssize_t count = send(fd, next, remaining, MSG_DONTWAIT);
         if(count > 0) {
@@ -147,6 +144,14 @@ static void reply(int fd, bool ok, const char *message) {
         else
             break;
     }
+    return remaining == 0;
+}
+
+static void reply(int fd, bool ok, const char *message) {
+    char line[160];
+    size_t size = (size_t)snprintf(line, sizeof(line), "%s %.150s\n",
+                                  ok ? "OK" : "ERR", message);
+    send_exact(fd, line, size, timer_ms_gettime64() + REPLY_MS);
 }
 
 static void handle_upload(int fd, const uint8_t header[HEADER_SIZE], uint64_t deadline) {
@@ -182,6 +187,36 @@ static void handle_upload(int fd, const uint8_t header[HEADER_SIZE], uint64_t de
     reply(fd, ok, message);
 }
 
+static void handle_results(int fd, const uint8_t header[RESULT_REQUEST_SIZE]) {
+    if(header[4] != TARGET_RESULT_VERSION || header[7] != 0) {
+        reply(fd, false, "Unsupported result request.");
+        return;
+    }
+    unsigned port = header[5], slot = header[6];
+    if(port >= 4 || slot < 1 || slot > 2) {
+        reply(fd, false, "Use a controller slot from A1 to D2");
+        return;
+    }
+
+    uint8_t result[TARGET_RESULT_SIZE];
+    char message[128];
+    unsigned generation = target_generation(port, slot);
+    mutex_lock(&io_lock);
+    bool ok = target_read_results(port, slot, generation, result, message, sizeof(message));
+    mutex_unlock(&io_lock);
+    set_status(message);
+    if(!ok) {
+        reply(fd, false, message);
+        return;
+    }
+
+    static const char success[] = "OK results\n";
+    uint64_t deadline = timer_ms_gettime64() + REPLY_MS;
+    if(!send_exact(fd, success, sizeof(success) - 1, deadline) ||
+       !send_exact(fd, result, sizeof(result), deadline))
+        set_status("Result transfer incomplete or timed out");
+}
+
 static void handle_request(int fd) {
     uint8_t header[HEADER_SIZE];
     uint64_t deadline = timer_ms_gettime64() + TRANSFER_MS;
@@ -193,6 +228,14 @@ static void handle_request(int fd) {
         char slots[3];
         snprintf(slots, sizeof(slots), "%02X", (unsigned)target_slot_mask());
         reply(fd, true, slots);
+        return;
+    }
+    if(!memcmp(header, "VMUR", REQUEST_TAG_SIZE)) {
+        if(!receive_exact(fd, header + REQUEST_TAG_SIZE, RESULT_REQUEST_SIZE - REQUEST_TAG_SIZE, deadline)) {
+            reply(fd, false, "Result request incomplete or timed out");
+            return;
+        }
+        handle_results(fd, header);
         return;
     }
     if(!receive_exact(fd, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {

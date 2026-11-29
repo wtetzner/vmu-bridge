@@ -135,6 +135,59 @@ pushes use their numbered filenames and replace installed games by default.
 that slot and continues with the remaining assignments. It prints the final
 success and failure counts and exits with an error if any transfer failed.
 
+## Pull experiment results
+
+Build and boot the updated receiver and use the updated host client. Install
+experiment `0060` with `make push EXPERIMENT=0060 SLOT=A1`. Launch it
+undocked and wait for its result card. A `+` in the lower right means the
+BIOS verified the flash write. Exit with MODE, redock it in a controller, and
+run this on the host:
+
+```sh
+build/vmu-transfer/vmu-push pull-results A1 --output build/vmu-results
+```
+
+Slot and receiver discovery work the same way as for uploads. Use `--host`
+or `--port` for an explicit receiver. The client retains the raw result block,
+payload, and JSON in a new directory. Collect the record before replacing the
+game. For physical evidence, retain the original VMS and VMI, notes on the
+device and power state, and the run metadata with the result files. To recover
+the exact installed starting image, copy bytes 8–19 of `record.bin` into the
+same offsets in the original VMS's final block. These are the only bytes the
+uploader stamps.
+
+The pull request is read-only. It fetches the final 512-byte block of the
+installed experiment game. Its versioned header identifies the experiment,
+the uploaded build, the installation, and the run sequence. The client checks
+the length and payload CRC, rejects an empty or damaged result, and recognizes
+a repeated pull into the same output directory. Each upload of a fresh
+instrumented game starts a new installation identity. The VMU holds a single
+result record, so pull it before running the probe again if you need both
+observations.
+
+### Result block format
+
+All multibyte fields are big-endian. Version 1 uses the following layout
+within the 512-byte block.
+
+| Offset | Field |
+| ---: | --- |
+| 0–3 | ASCII `VMUR` |
+| 4 | Format version, currently 1 |
+| 5 | State, 0 empty or 1 complete |
+| 6–7 | Experiment number |
+| 8–11 | CRC-32 of the original, unstamped VMS |
+| 12–19 | Installation nonce stamped by the uploader |
+| 20–23 | Run sequence, starting at 1 |
+| 24–25 | Payload length, 1–144 for a completed record |
+| 26–27 | CRC-16/CCITT-FALSE of the payload |
+| 28 onward | Raw experiment bytes followed by padding |
+
+The client sends `VMUR` followed by the version, zero-based controller
+port, one-based VMU slot, and a reserved zero byte over the existing TCP
+port. The receiver replies with `OK results` and a newline, then the block,
+or with an `ERR` status line.
+
 ## Verify
 
 ```sh

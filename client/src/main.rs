@@ -1,4 +1,5 @@
 mod discovery;
+mod results;
 
 use std::env;
 use std::ffi::OsString;
@@ -11,18 +12,20 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-Copy a standalone VMS game to a Dreamcast VMU.
+Copy a standalone VMS game to a Dreamcast VMU or collect experiment results.
 
 Usage: vmu-push [--host HOST] [SLOT] FILE.vms [--name NAME] [--replace] [--port PORT]
        vmu-push HOST SLOT FILE.vms [--name NAME] [--replace] [--port PORT]
        vmu-push --batch [--host HOST] [--replace] [--port PORT] -- NAME FILE.vms [NAME FILE.vms ...]
+       vmu-push pull-results [SLOT] [--host HOST] [--port PORT] [--output DIR]
 
 --host     Dreamcast IPv4 address or hostname (omit for LAN discovery)
 SLOT       Controller port and VMU slot, A1 through D2 (omit to select a connected VMU)
 --name     File name on the VMU (default VMUGAME, up to 12 ASCII characters)
 --batch    Assign the listed games to occupied VMU slots in port and slot order
 --replace  Allow replacing the installed game
---port     Discovery and upload port (default 17421)";
+--port     Discovery and transfer port (default 17421)
+--output   Directory for collected results (default build/vmu-results)";
 const DEFAULT_PORT: u16 = 17421;
 const PROTOCOL_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 28;
@@ -34,7 +37,7 @@ const MAX_REPLY_SIZE: usize = 512;
 const MAX_VMUS: usize = 8;
 
 #[derive(Debug)]
-struct Upload {
+struct Command {
     host: Option<String>,
     port: u16,
     replace: bool,
@@ -45,6 +48,7 @@ struct Upload {
 enum Transfer {
     Single { slot: Option<Slot>, game: Game },
     Batch(Vec<Game>),
+    PullResults { slot: Option<Slot>, output: PathBuf },
 }
 
 #[derive(Debug)]
@@ -91,12 +95,14 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Upload>, String> {
-    let mut args = args.into_iter();
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Command>, String> {
+    let mut args = args.into_iter().peekable();
+    let pulling_results = args.next_if(|arg| arg == "pull-results").is_some();
     let mut positional = Vec::new();
     let mut host = None;
     let mut port = DEFAULT_PORT;
     let mut name = None;
+    let mut output = None;
     let mut batch = false;
     let mut replace = false;
     let mut positional_only = false;
@@ -108,11 +114,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Upload>
                     positional_only = true;
                     continue;
                 }
-                Some("--replace") => {
+                Some("--replace") if !pulling_results => {
                     replace = true;
                     continue;
                 }
-                Some("--batch") => {
+                Some("--batch") if !pulling_results => {
                     batch = true;
                     continue;
                 }
@@ -121,7 +127,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Upload>
                         Some((key, value)) => (key, Some(OsString::from(value))),
                         None => (flag, None),
                     };
-                    if !matches!(key, "--host" | "--port" | "--name") {
+                    if key == "--output" && pulling_results {
+                        let path = inline
+                            .or_else(|| args.next())
+                            .filter(|path| !path.is_empty())
+                            .ok_or("--output requires a directory")?;
+                        output = Some(PathBuf::from(path));
+                        continue;
+                    }
+                    if !matches!(key, "--host" | "--port") && (pulling_results || key != "--name") {
                         return Err(format!("unknown option {flag}"));
                     }
                     let value = inline
@@ -156,7 +170,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Upload>
         positional.push(arg);
     }
 
-    let transfer = if batch {
+    let transfer = if pulling_results {
+        let slot = match positional.as_slice() {
+            [] => None,
+            [slot] => Some(Slot::parse(slot)?),
+            _ => return Err("expected pull-results [SLOT]".into()),
+        };
+        Transfer::PullResults {
+            slot,
+            output: output.unwrap_or_else(|| PathBuf::from("build/vmu-results")),
+        }
+    } else if batch {
         if name.is_some() {
             return Err("supply a filename with each VMS in batch mode".into());
         }
@@ -196,7 +220,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Upload>
             },
         }
     };
-    Ok(Some(Upload {
+    Ok(Some(Command {
         host,
         port,
         replace,
@@ -215,6 +239,7 @@ fn read_game(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
+    results::stamp_install(&mut game);
     Ok(game)
 }
 
@@ -302,7 +327,7 @@ fn choose<T: Copy + fmt::Display>(
         output.flush()?;
         line.clear();
         if input.read_line(&mut line)? == 0 || line.trim().eq_ignore_ascii_case("q") {
-            return Err(io::Error::other("upload cancelled"));
+            return Err(io::Error::other("selection cancelled"));
         }
         if let Ok(choice) = line.trim().parse::<usize>() {
             if (1..=choices.len()).contains(&choice) {
@@ -348,9 +373,10 @@ fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     Err(format!("could not connect to {host}:{port}: {reason}"))
 }
 
-fn read_reply(input: impl Read) -> Result<String, String> {
+fn read_reply(input: impl BufRead) -> Result<String, String> {
     let mut bytes = Vec::new();
-    BufReader::new(input.take(MAX_REPLY_SIZE as u64))
+    input
+        .take(MAX_REPLY_SIZE as u64)
         .read_until(b'\n', &mut bytes)
         .map_err(|error| format!("receiving reply: {error}"))?;
     if bytes.pop() != Some(b'\n') {
@@ -393,16 +419,16 @@ fn query_slots(host: &str, port: u16, help: &str) -> Result<(SocketAddr, Vec<Slo
         // half so it can reply immediately instead of waiting for more bytes.
         .and_then(|()| connection.shutdown(Shutdown::Write))
         .map_err(|error| format!("requesting VMU slots: {error}"))?;
-    let reply =
-        read_reply(connection).map_err(|error| format!("could not list VMUs: {error}. {help}"))?;
+    let reply = read_reply(BufReader::new(connection))
+        .map_err(|error| format!("could not list VMUs: {error}. {help}"))?;
     Ok((peer, parse_slot_mask(&reply)?))
 }
 
-fn select_host(upload: &Upload) -> Result<String, String> {
-    match &upload.host {
+fn select_host(command: &Command) -> Result<String, String> {
+    match &command.host {
         Some(host) => Ok(host.clone()),
         None => {
-            let addresses = discovery::discover(upload.port)?;
+            let addresses = discovery::discover(command.port)?;
             let address = pick(&addresses, &RECEIVER)?;
             eprintln!("Using Dreamcast at {address}");
             Ok(address.to_string())
@@ -432,36 +458,44 @@ fn send_game(
         .write_all(&request_header(slot, name, replace, game))
         .and_then(|()| connection.write_all(game))
         .map_err(|error| format!("sending upload: {error}"))?;
-    read_reply(connection)
+    read_reply(BufReader::new(connection))
 }
 
-fn push(upload: &Upload) -> Result<ExitCode, String> {
-    match &upload.transfer {
+fn connect_to_slot(command: &Command, slot: Option<Slot>) -> Result<(TcpStream, Slot), String> {
+    let host = select_host(command)?;
+    if let Some(slot) = slot {
+        return Ok((connect(&host, command.port)?, slot));
+    }
+    let (peer, slots) = query_slots(
+        &host,
+        command.port,
+        "Boot the updated transfer image or supply SLOT explicitly.",
+    )?;
+    let slot = pick(&slots, &VMU)?;
+    eprintln!("Using VMU in slot {slot}");
+    Ok((connect_to_peer(peer)?, slot))
+}
+
+fn execute(command: &Command) -> Result<ExitCode, String> {
+    match &command.transfer {
         Transfer::Single { slot, game } => {
             let bytes = read_game(&game.path)?;
-            let host = select_host(upload)?;
-            let (connection, slot) = match slot {
-                Some(slot) => (connect(&host, upload.port)?, *slot),
-                None => {
-                    let (peer, slots) = query_slots(
-                        &host,
-                        upload.port,
-                        "Boot the updated transfer image or supply SLOT explicitly.",
-                    )?;
-                    let slot = pick(&slots, &VMU)?;
-                    eprintln!("Using VMU in slot {slot}");
-                    (connect_to_peer(peer)?, slot)
-                }
-            };
-            let message = send_game(connection, slot, &game.name, upload.replace, &bytes)?;
+            let (connection, slot) = connect_to_slot(command, *slot)?;
+            let message = send_game(connection, slot, &game.name, command.replace, &bytes)?;
             println!("{message}");
             Ok(ExitCode::SUCCESS)
         }
-        Transfer::Batch(games) => push_batch(upload, games),
+        Transfer::Batch(games) => push_batch(command, games),
+        Transfer::PullResults { slot, output } => {
+            let (connection, slot) = connect_to_slot(command, *slot)?;
+            let path = results::pull(connection, slot, output)?;
+            println!("Saved VMU results to {}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-fn push_batch(upload: &Upload, games: &[Game]) -> Result<ExitCode, String> {
+fn push_batch(upload: &Command, games: &[Game]) -> Result<ExitCode, String> {
     let bytes = games
         .iter()
         .map(|game| read_game(&game.path))
@@ -507,7 +541,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Some(upload)) => match push(&upload) {
+        Ok(Some(command)) => match execute(&command) {
             Ok(status) => status,
             Err(error) => {
                 eprintln!("vmu-push: {error}");
@@ -526,8 +560,48 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn parse(args: &[&str]) -> Result<Option<Upload>, String> {
+    fn parse(args: &[&str]) -> Result<Option<Command>, String> {
         parse_args(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parses_result_collection_options() {
+        let command = parse(&[
+            "pull-results",
+            "d2",
+            "--host",
+            "dc.local",
+            "--port=17422",
+            "--output",
+            "my results",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(command.host.as_deref(), Some("dc.local"));
+        assert_eq!(command.port, 17422);
+        let Transfer::PullResults {
+            slot: Some(slot),
+            output,
+        } = command.transfer
+        else {
+            panic!("expected results collection for an explicit slot");
+        };
+        assert_eq!(slot.to_string(), "D2");
+        assert_eq!(output, Path::new("my results"));
+
+        let command = parse(&["pull-results"]).unwrap().unwrap();
+        let Transfer::PullResults { slot: None, output } = command.transfer else {
+            panic!("expected results collection using slot discovery");
+        };
+        assert_eq!(output, Path::new("build/vmu-results"));
+        for invalid in [
+            ["pull-results", "--replace"],
+            ["pull-results", "--output"],
+            ["pull-results", "E1"],
+            ["game.vms", "--output=my-results"],
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

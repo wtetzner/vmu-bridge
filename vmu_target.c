@@ -16,6 +16,8 @@ enum {
     ENTRIES_PER_BLOCK = VMU_BLOCK_SIZE / sizeof(vmu_dir_t)
 };
 
+_Static_assert(TARGET_RESULT_SIZE == VMU_BLOCK_SIZE, "Result must occupy one VMU block");
+
 struct mounted_vmu {
     unsigned port;
     unsigned slot;
@@ -208,6 +210,91 @@ static bool collect_owners(const struct filesystem *fs, int *owner) {
         if(block != VMU_FAT_LAST_IN_FILE)
             return false;
     }
+    return true;
+}
+
+bool target_read_results(unsigned port, unsigned slot, unsigned expected_generation,
+                         uint8_t result[TARGET_RESULT_SIZE], char *message, size_t message_size) {
+    if(vmufs_mutex_lock() != 0) {
+        snprintf(message, message_size, "VMU filesystem is busy.");
+        return false;
+    }
+
+    struct mounted_vmu target;
+    struct filesystem fs = {0};
+    const char *error = NULL;
+    enum target_presence presence = get_target(port, slot, &target);
+    if(presence != TARGET_READY) {
+        error = presence == TARGET_NO_CONTROLLER ? "No controller on that port." : "No VMU in that slot.";
+        goto done;
+    }
+    if(target.generation != expected_generation) {
+        error = "VMU changed during the result request.";
+        goto done;
+    }
+
+    error = read_directory(&target, &fs);
+    if(error)
+        goto done;
+    if(!read_block(&target, fs.root.fat_loc, fs.fat)) {
+        error = "Could not read the VMU FAT.";
+        goto done;
+    }
+
+    int owner[ROOT_BLOCK + 1];
+    if(!collect_owners(&fs, owner)) {
+        error = "VMU has an inconsistent FAT or directory.";
+        goto done;
+    }
+
+    int game = -1;
+    unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
+    for(unsigned i = 0; i < entries; ++i) {
+        if(fs.directory[i].filetype != VMU_FILE_GAME)
+            continue;
+        if(game >= 0) {
+            error = "VMU contains multiple game entries.";
+            goto done;
+        }
+        game = i;
+    }
+    if(game < 0) {
+        error = "No experiment game is installed.";
+        goto done;
+    }
+
+    const vmu_dir_t *entry = &fs.directory[game];
+    unsigned blocks = entry->filesize;
+    if(entry->firstblk != 0 || blocks < 3 || blocks > GAME_MAX_BLOCKS) {
+        error = "Installed game has no supported result block.";
+        goto done;
+    }
+    for(unsigned block = 0; block + 1 < blocks; ++block) {
+        if(fs.fat[block] != block + 1) {
+            error = "Installed game does not occupy contiguous blocks.";
+            goto done;
+        }
+    }
+    /* The validated game chain owns this final block. No FAT or file data is written. */
+    memset(result, 0, TARGET_RESULT_SIZE);
+    if(!read_block(&target, blocks - 1, result)) {
+        error = "Could not read the experiment result block.";
+        goto done;
+    }
+    if(memcmp(result, "VMUR", 4) || result[4] != TARGET_RESULT_VERSION)
+        error = "Installed game has no supported result block.";
+
+done:
+    free(fs.directory);
+    if(presence == TARGET_READY && !still_mounted(&target))
+        error = "VMU disconnected during the result request.";
+    vmufs_mutex_unlock();
+
+    if(error) {
+        snprintf(message, message_size, "%c%u: %s", 'A' + port, slot, error);
+        return false;
+    }
+    snprintf(message, message_size, "%c%u: read experiment results.", 'A' + port, slot);
     return true;
 }
 
