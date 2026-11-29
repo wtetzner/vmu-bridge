@@ -106,7 +106,7 @@ impl<'a> ResultRecord<'a> {
             return Err("the VMU result has an invalid experiment or run sequence".into());
         }
         if install_nonce == 0 {
-            return Err("the installed experiment has no installation ID. Upload it with the updated vmu-push.".into());
+            return Err("the installed experiment has no installation ID. Upload it with the updated vmu-bridge.".into());
         }
 
         let length = u16::from_be_bytes(block[24..26].try_into().unwrap()) as usize;

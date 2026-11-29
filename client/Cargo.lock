@@ -3,5 +3,5 @@
 version = 3
 
 [[package]]
-name = "vmu-push"
+name = "vmu-bridge"
 version = "0.1.0"

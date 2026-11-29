@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$(dirname -- "$0")" && pwd)
 make_command=${1:-make}
 target=${2:-all}
-source_kos="$here/kos"
-root=$(cd -- "$here/.." && pwd)
-build="$root/build/vmu-transfer"
+source_kos="$root/kos"
+build="$root/build"
 export TMPDIR="$build/tmp"
 mkdir -p "$TMPDIR"
 
 if [[ ! -f "$source_kos/env/environ_base.sh" ]]; then
-    git -C "$root" submodule update --init -- transfer/kos
+    git -C "$root" submodule update --init -- kos
 fi
 
 # Both upstream builds write beside their sources. Use the checked-out KOS
@@ -78,9 +77,9 @@ if [[ ! -f "$KOS_BASE/.kernel-built" ||
     touch "$KOS_BASE/.kernel-built"
 fi
 for unit in transfer vmu_target; do
-    kos-cc -std=gnu17 -Wextra -Werror -c "$here/$unit.c" -o "$build/$unit.o"
+    kos-cc -std=gnu17 -Wextra -Werror -c "$root/$unit.c" -o "$build/$unit.o"
 done
-kos-cc -o "$build/vmu-transfer.elf" "$build/transfer.o" "$build/vmu_target.o"
-kos-objcopy -O binary "$build/vmu-transfer.elf" "$build/vmu-transfer.bin"
-"$KOS_BASE/utils/scramble/scramble" "$build/vmu-transfer.bin" "$build/1ST_READ.BIN"
-printf 'Built %s\n' "$build/vmu-transfer.elf"
+kos-cc -o "$build/vmu-bridge.elf" "$build/transfer.o" "$build/vmu_target.o"
+kos-objcopy -O binary "$build/vmu-bridge.elf" "$build/vmu-bridge.bin"
+"$KOS_BASE/utils/scramble/scramble" "$build/vmu-bridge.bin" "$build/1ST_READ.BIN"
+printf 'Built %s\n' "$build/vmu-bridge.elf"

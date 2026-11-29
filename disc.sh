@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-here=$(cd -- "$(dirname -- "$0")" && pwd)
-build=$(cd -- "$here/.." && pwd)/build/vmu-transfer
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+build="$root/build"
 make_command=${1:-make}
 tools="$build/disc-tools"
 image="$build/gdemu"
@@ -77,8 +77,8 @@ dd if=/dev/zero of="$scratch/PAD.BIN" bs=2048 count=300 2>/dev/null
 (
     cd "$scratch"
     # This mkdcdisc revision leaves the template IP.BIN checksum in place.
-    "$mkdcdisc/mkdcdisc" -e "$build/vmu-transfer.elf" -n "VMU Game Transfer" \
-        -a "VMU Experiments" -s T0000 -f PAD.BIN -m -N -o disc.cdi
+    "$mkdcdisc/mkdcdisc" -e "$build/vmu-bridge.elf" -n "VMU Bridge" \
+        -a "VMU Bridge" -s T0000 -f PAD.BIN -m -N -o disc.cdi
 )
 test -s "$scratch/disc.cdi"
 mv "$scratch/disc.cdi" "$image/disc.cdi"

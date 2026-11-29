@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 Copy a standalone VMS game to a Dreamcast VMU or collect experiment results.
 
-Usage: vmu-push [--host HOST] [SLOT] FILE.vms [--name NAME] [--replace] [--port PORT]
-       vmu-push HOST SLOT FILE.vms [--name NAME] [--replace] [--port PORT]
-       vmu-push --batch [--host HOST] [--replace] [--port PORT] -- NAME FILE.vms [NAME FILE.vms ...]
-       vmu-push pull-results [SLOT] [--host HOST] [--port PORT] [--output DIR]
+Usage: vmu-bridge [--host HOST] [SLOT] FILE.vms [--name NAME] [--replace] [--port PORT]
+       vmu-bridge HOST SLOT FILE.vms [--name NAME] [--replace] [--port PORT]
+       vmu-bridge --batch [--host HOST] [--replace] [--port PORT] -- NAME FILE.vms [NAME FILE.vms ...]
+       vmu-bridge pull-results [SLOT] [--host HOST] [--port PORT] [--output DIR]
 
 --host     Dreamcast IPv4 address or hostname (omit for LAN discovery)
 SLOT       Controller port and VMU slot, A1 through D2 (omit to select a connected VMU)
@@ -519,7 +519,7 @@ fn push_batch(upload: &Command, games: &[Game]) -> Result<ExitCode, String> {
         match result {
             Ok(message) => println!("{message}"),
             Err(error) => {
-                eprintln!("vmu-push: {path} to {slot}: {error}");
+                eprintln!("vmu-bridge: {path} to {slot}: {error}");
                 failed += 1;
             }
         }
@@ -544,12 +544,12 @@ fn main() -> ExitCode {
         Ok(Some(command)) => match execute(&command) {
             Ok(status) => status,
             Err(error) => {
-                eprintln!("vmu-push: {error}");
+                eprintln!("vmu-bridge: {error}");
                 ExitCode::FAILURE
             }
         },
         Err(error) => {
-            eprintln!("vmu-push: {error}\n\n{USAGE}");
+            eprintln!("vmu-bridge: {error}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }

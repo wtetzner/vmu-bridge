@@ -385,7 +385,7 @@ static const char *slot_label(const struct slot_view *view) {
 static void draw_screen(const struct slot_view slots[4][2]) {
     const uint16_t white = 0xffff, accent = 0x7fdd, muted = 0xb5d6;
     char line[128];
-    draw_line(0, "VMU Game Transfer", accent);
+    draw_line(0, "VMU Bridge", accent);
     const netif_t *nic = net_default_dev;
     if(nic && (nic->ip_addr[0] || nic->ip_addr[1] || nic->ip_addr[2] || nic->ip_addr[3])) {
         snprintf(line, sizeof(line), "IP %u.%u.%u.%u   TCP %u",
