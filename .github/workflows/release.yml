@@ -1,0 +1,115 @@
+name: Release builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    name: Build client (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            runner: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            python: python3
+            archive: vmu-bridge-macos-universal.tar.gz
+          - platform: linux
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+            python: python3
+            archive: vmu-bridge-linux-x86_64.tar.gz
+          - platform: windows
+            runner: windows-2025
+            targets: x86_64-pc-windows-msvc
+            python: python
+            archive: vmu-bridge-windows-x86_64.zip
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install musl linker
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Set up Rust
+        env:
+          RUST_TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-docs
+          rustup default stable
+          read -r -a targets <<< "$RUST_TARGETS"
+          rustup target add "${targets[@]}"
+      - name: Test client
+        run: |
+          cargo test --manifest-path client/Cargo.toml --locked
+          cargo run --manifest-path client/Cargo.toml --locked -- --help
+      - name: Package client
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          PYTHON: ${{ matrix.python }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: bash build-releases.sh "$PLATFORM"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-part-${{ matrix.platform }}
+          path: build/release/${{ matrix.archive }}
+          if-no-files-found: error
+
+  dreamcast:
+    name: Build Dreamcast disc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install toolchain build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gettext texinfo curl wget patch xz-utils \
+            libgmp-dev libmpfr-dev libmpc-dev libelf-dev libjpeg-dev libpng-dev python3
+      - name: Package disc
+        run: bash build-releases.sh dreamcast
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-part-dreamcast
+          path: build/release/vmu-bridge-dreamcast.zip
+          if-no-files-found: error
+
+  assets:
+    name: Collect release assets
+    needs: [client, dreamcast]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-part-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum vmu-bridge-macos-universal.tar.gz \
+            vmu-bridge-linux-x86_64.tar.gz \
+            vmu-bridge-windows-x86_64.zip \
+            vmu-bridge-dreamcast.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error

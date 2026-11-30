@@ -16,7 +16,8 @@ enum {
     ENTRIES_PER_BLOCK = VMU_BLOCK_SIZE / sizeof(vmu_dir_t)
 };
 
-_Static_assert(TARGET_RESULT_SIZE == VMU_BLOCK_SIZE, "Result must occupy one VMU block");
+_Static_assert(TARGET_FILE_MAX == (ROOT_BLOCK - 1) * VMU_BLOCK_SIZE, "File must fit the user area");
+_Static_assert(TARGET_LIST_ENTRY_SIZE == 1 + VMU_FILENAME_SIZE + 2, "Directory entry wire width");
 
 struct mounted_vmu {
     unsigned port;
@@ -213,114 +214,159 @@ static bool collect_owners(const struct filesystem *fs, int *owner) {
     return true;
 }
 
-bool target_read_results(unsigned port, unsigned slot, unsigned expected_generation,
-                         uint8_t result[TARGET_RESULT_SIZE], char *message, size_t message_size) {
+/* The caller holds the VMU filesystem mutex. The captured generation ensures
+   the card cannot be exchanged between selecting a slot and opening it. */
+static const char *load_filesystem(unsigned port, unsigned slot, unsigned expected_generation,
+                                  struct mounted_vmu *target, struct filesystem *fs, int *owner) {
+    enum target_presence presence = get_target(port, slot, target);
+    if(presence == TARGET_NO_CONTROLLER)
+        return "No controller on that port.";
+    if(presence == TARGET_NO_VMU)
+        return "No VMU in that slot.";
+    if(target->generation != expected_generation)
+        return "The VMU changed during the request. Retry with the current card.";
+
+    const char *error = read_directory(target, fs);
+    if(error)
+        return error;
+    if(!read_block(target, fs->root.fat_loc, fs->fat))
+        return "Could not read the VMU FAT.";
+    if(!collect_owners(fs, owner))
+        return "VMU has an inconsistent FAT or directory.";
+    return NULL;
+}
+
+static bool is_vms_file(const vmu_dir_t *entry) {
+    return entry->filetype == VMU_FILE_GAME || entry->filetype == VMU_FILE_DATA;
+}
+
+static void directory_name(const vmu_dir_t *entry, char name[VMU_FILENAME_SIZE + 1]) {
+    memcpy(name, entry->filename, VMU_FILENAME_SIZE);
+    name[VMU_FILENAME_SIZE] = '\0';
+    size_t length = strlen(name);
+    while(length && name[length - 1] == ' ')
+        name[--length] = '\0';
+}
+
+static bool finish_read(const struct mounted_vmu *target, struct filesystem *fs,
+                        const char *error, char *message, size_t message_size) {
+    free(fs->directory);
+    if(target->device && !still_mounted(target))
+        error = "VMU disconnected during the read.";
+    vmufs_mutex_unlock();
+    if(error) {
+        snprintf(message, message_size, "%s", error);
+        return false;
+    }
+    snprintf(message, message_size, "%c%u: VMU read complete.", 'A' + target->port, target->slot);
+    return true;
+}
+
+bool target_list_files(unsigned port, unsigned slot, unsigned expected_generation,
+                       uint8_t *out, size_t capacity, size_t *size,
+                       char *message, size_t message_size) {
+    *size = 0;
     if(vmufs_mutex_lock() != 0) {
         snprintf(message, message_size, "VMU filesystem is busy.");
         return false;
     }
 
-    struct mounted_vmu target;
+    struct mounted_vmu target = {0};
     struct filesystem fs = {0};
-    const char *error = NULL;
-    enum target_presence presence = get_target(port, slot, &target);
-    if(presence != TARGET_READY) {
-        error = presence == TARGET_NO_CONTROLLER ? "No controller on that port." : "No VMU in that slot.";
-        goto done;
-    }
-    if(target.generation != expected_generation) {
-        error = "VMU changed during the result request.";
-        goto done;
-    }
-
-    error = read_directory(&target, &fs);
-    if(error)
-        goto done;
-    if(!read_block(&target, fs.root.fat_loc, fs.fat)) {
-        error = "Could not read the VMU FAT.";
-        goto done;
-    }
-
     int owner[ROOT_BLOCK + 1];
-    if(!collect_owners(&fs, owner)) {
-        error = "VMU has an inconsistent FAT or directory.";
-        goto done;
-    }
+    const char *error = load_filesystem(port, slot, expected_generation, &target, &fs, owner);
+    if(error)
+        return finish_read(&target, &fs, error, message, message_size);
 
-    int game = -1;
+    size_t written = 0;
     unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
     for(unsigned i = 0; i < entries; ++i) {
-        if(fs.directory[i].filetype != VMU_FILE_GAME)
+        const vmu_dir_t *entry = &fs.directory[i];
+        if(!is_vms_file(entry))
             continue;
-        if(game >= 0) {
-            error = "VMU contains multiple game entries.";
-            goto done;
-        }
-        game = i;
-    }
-    if(game < 0) {
-        error = "No experiment game is installed.";
-        goto done;
+        if(capacity - written < TARGET_LIST_ENTRY_SIZE)
+            return finish_read(&target, &fs, "VMU directory is too large.", message, message_size);
+
+        uint8_t *wire = out + written;
+        wire[0] = entry->filetype;
+        memcpy(wire + 1, entry->filename, VMU_FILENAME_SIZE);
+        wire[1 + VMU_FILENAME_SIZE] = entry->filesize >> 8;
+        wire[2 + VMU_FILENAME_SIZE] = entry->filesize & 0xff;
+        written += TARGET_LIST_ENTRY_SIZE;
     }
 
-    const vmu_dir_t *entry = &fs.directory[game];
-    unsigned blocks = entry->filesize;
-    if(entry->firstblk != 0 || blocks < 3 || blocks > GAME_MAX_BLOCKS) {
-        error = "Installed game has no supported result block.";
-        goto done;
-    }
-    for(unsigned block = 0; block + 1 < blocks; ++block) {
-        if(fs.fat[block] != block + 1) {
-            error = "Installed game does not occupy contiguous blocks.";
-            goto done;
-        }
-    }
-    /* The validated game chain owns this final block. No FAT or file data is written. */
-    memset(result, 0, TARGET_RESULT_SIZE);
-    if(!read_block(&target, blocks - 1, result)) {
-        error = "Could not read the experiment result block.";
-        goto done;
-    }
-    if(memcmp(result, "VMUR", 4) || result[4] != TARGET_RESULT_VERSION)
-        error = "Installed game has no supported result block.";
+    if(!finish_read(&target, &fs, NULL, message, message_size))
+        return false;
+    *size = written;
+    return true;
+}
 
-done:
-    free(fs.directory);
-    if(presence == TARGET_READY && !still_mounted(&target))
-        error = "VMU disconnected during the result request.";
-    vmufs_mutex_unlock();
-
-    if(error) {
-        snprintf(message, message_size, "%c%u: %s", 'A' + port, slot, error);
+bool target_read_file(unsigned port, unsigned slot, unsigned expected_generation, const char *name,
+                      uint8_t image[TARGET_FILE_MAX], size_t *size, uint8_t filename[12],
+                      char *message, size_t message_size) {
+    *size = 0;
+    if(vmufs_mutex_lock() != 0) {
+        snprintf(message, message_size, "VMU filesystem is busy.");
         return false;
     }
-    snprintf(message, message_size, "%c%u: read experiment results.", 'A' + port, slot);
+
+    struct mounted_vmu target = {0};
+    struct filesystem fs = {0};
+    int owner[ROOT_BLOCK + 1];
+    const char *error = load_filesystem(port, slot, expected_generation, &target, &fs, owner);
+    if(error)
+        return finish_read(&target, &fs, error, message, message_size);
+
+    const vmu_dir_t *match = NULL;
+    unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
+    for(unsigned i = 0; i < entries; ++i) {
+        const vmu_dir_t *entry = &fs.directory[i];
+        if(!is_vms_file(entry))
+            continue;
+        char candidate[VMU_FILENAME_SIZE + 1];
+        directory_name(entry, candidate);
+        if(*name ? strcmp(name, candidate) != 0 : entry->filetype != VMU_FILE_GAME)
+            continue;
+        if(match)
+            return finish_read(&target, &fs, "The VMU has multiple matching files.", message, message_size);
+        match = entry;
+    }
+    if(!match) {
+        error = *name ? "File not found on the VMU." : "No game is installed on the VMU.";
+        return finish_read(&target, &fs, error, message, message_size);
+    }
+
+    size_t length = (size_t)match->filesize * VMU_BLOCK_SIZE;
+    memset(image, 0, length);
+    unsigned block = match->firstblk;
+    /* load_filesystem validated the complete chain, including its terminator. */
+    for(size_t offset = 0; offset < length; offset += VMU_BLOCK_SIZE) {
+        if(!read_block(&target, block, image + offset))
+            return finish_read(&target, &fs, "Could not read a VMU file block.", message, message_size);
+        block = fs.fat[block];
+    }
+    memcpy(filename, match->filename, VMU_FILENAME_SIZE);
+
+    if(!finish_read(&target, &fs, NULL, message, message_size))
+        return false;
+    *size = length;
     return true;
 }
 
 static bool valid_filename(const char *name) {
     size_t length = strlen(name);
-    if(!length || length > VMU_FILENAME_SIZE ||
+    if(!length || length > VMU_FILENAME_SIZE || name[length - 1] == ' ' ||
        !strcmp(name, ".") || !strcmp(name, ".."))
         return false;
-    return strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == length;
-}
-
-static bool filename_matches(const vmu_dir_t *entry, const char *name) {
-    char filename[VMU_FILENAME_SIZE + 1];
-    memcpy(filename, entry->filename, VMU_FILENAME_SIZE);
-    filename[VMU_FILENAME_SIZE] = '\0';
-    size_t length = strlen(filename);
-    while(length && filename[length - 1] == ' ')
-        filename[--length] = '\0';
-    return strcasecmp(filename, name) == 0;
+    return strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.- ") == length;
 }
 
 bool target_install(unsigned port, unsigned slot, unsigned expected_generation, const char *name,
-                    const uint8_t *image, size_t size, bool replace,
+                    const uint8_t *image, size_t size, bool replace, bool data,
                     char *message, size_t message_size) {
-    if(!valid_filename(name) || size % VMU_BLOCK_SIZE ||
-       size < 2 * VMU_BLOCK_SIZE || size > GAME_MAX_BLOCKS * VMU_BLOCK_SIZE) {
+    size_t minimum = data ? VMU_BLOCK_SIZE : 2 * VMU_BLOCK_SIZE;
+    size_t maximum = data ? TARGET_FILE_MAX : GAME_MAX_BLOCKS * VMU_BLOCK_SIZE;
+    if(!valid_filename(name) || size % VMU_BLOCK_SIZE || size < minimum || size > maximum) {
         snprintf(message, message_size, "Invalid VMU filename or VMS length.");
         return false;
     }
@@ -330,58 +376,47 @@ bool target_install(unsigned port, unsigned slot, unsigned expected_generation, 
         return false;
     }
 
-    struct mounted_vmu target;
+    struct mounted_vmu target = {0};
     struct filesystem fs = {0};
-    const char *error = NULL;
+    int owner[ROOT_BLOCK + 1];
     bool write_started = false;
-    enum target_presence presence = get_target(port, slot, &target);
-    if(presence != TARGET_READY) {
-        error = presence == TARGET_NO_CONTROLLER ? "No controller on that port." : "No VMU in that slot.";
-        goto done;
-    }
-    if(target.generation != expected_generation) {
-        error = "VMU changed during the upload. Retry with the current card.";
-        goto done;
-    }
-
-    error = read_directory(&target, &fs);
+    const char *error = load_filesystem(port, slot, expected_generation, &target, &fs, owner);
     if(error)
         goto done;
-    if(!read_block(&target, fs.root.fat_loc, fs.fat)) {
-        error = "Could not read the VMU FAT.";
-        goto done;
-    }
 
-    int owner[ROOT_BLOCK + 1];
-    if(!collect_owners(&fs, owner)) {
-        error = "VMU has an inconsistent FAT or directory.";
-        goto done;
-    }
-
-    int game = -1, empty = -1;
+    int existing = -1, empty = -1;
     unsigned entries = fs.root.dir_size * ENTRIES_PER_BLOCK;
     for(unsigned i = 0; i < entries; ++i) {
         const vmu_dir_t *entry = &fs.directory[i];
         if(!entry->filetype) {
             if(empty < 0)
                 empty = i;
-        } else if(entry->filetype == VMU_FILE_GAME) {
-            if(game >= 0) {
-                error = "VMU contains multiple game entries.";
+            continue;
+        }
+
+        char candidate[VMU_FILENAME_SIZE + 1];
+        directory_name(entry, candidate);
+        bool matching_name = strcasecmp(candidate, name) == 0;
+        bool replaceable = data ? entry->filetype == VMU_FILE_DATA && !strcmp(candidate, name)
+                                : entry->filetype == VMU_FILE_GAME;
+        if(replaceable) {
+            if(existing >= 0) {
+                error = "VMU contains multiple matching entries.";
                 goto done;
             }
-            game = i;
-        } else if(filename_matches(entry, name)) {
-            error = "A VMU data file already uses that name.";
+            existing = i;
+        } else if(matching_name) {
+            error = "Another VMU file already uses that name.";
             goto done;
         }
     }
-
-    if(game >= 0 && !replace) {
-        error = "VMU already has a game. Use --replace to overwrite it.";
+    if(existing >= 0 && !replace) {
+        error = data ? "VMU already has that data file. Use --replace to overwrite it."
+                     : "VMU already has a game. Use --replace to overwrite it.";
         goto done;
     }
-    int index = game >= 0 ? game : empty;
+
+    int index = existing >= 0 ? existing : empty;
     if(index < 0) {
         error = "VMU directory is full.";
         goto done;
@@ -389,45 +424,72 @@ bool target_install(unsigned port, unsigned slot, unsigned expected_generation, 
 
     unsigned blocks = size / VMU_BLOCK_SIZE;
     if(blocks > fs.root.blk_cnt) {
-        error = "Game exceeds the VMU user area.";
+        error = "File exceeds the VMU user area.";
         goto done;
     }
-    for(unsigned block = 0; block < blocks; ++block) {
-        bool reclaimable = game >= 0 && owner[block] == game;
-        if(!reclaimable && fs.fat[block] != VMU_FAT_UNALLOCATED) {
-            error = "VMU needs contiguous free space from block 0. Back up and move data files.";
+
+    uint16_t chain[ROOT_BLOCK + 1];
+    bool retire_old_data = false;
+    if(data) {
+        /* Allocate saves from the high end, and keep an existing file intact
+           during the payload write if there is space for a fresh chain. */
+        unsigned found = 0;
+        for(unsigned block = fs.root.blk_cnt; block-- && found < blocks;) {
+            if(fs.fat[block] == VMU_FAT_UNALLOCATED)
+                chain[found++] = block;
+        }
+        retire_old_data = existing >= 0 && found == blocks;
+        if(existing >= 0) {
+            for(unsigned block = fs.root.blk_cnt; block-- && found < blocks;) {
+                if(owner[block] == existing)
+                    chain[found++] = block;
+            }
+        }
+        if(found != blocks) {
+            error = "VMU does not have enough free space for the data file.";
             goto done;
+        }
+    } else {
+        /* Games need block zero and consecutive blocks. */
+        for(unsigned block = 0; block < blocks; ++block) {
+            bool reclaimable = existing >= 0 && owner[block] == existing;
+            if(!reclaimable && fs.fat[block] != VMU_FAT_UNALLOCATED) {
+                error = "VMU needs contiguous free space from block 0. Back up and move data files.";
+                goto done;
+            }
+            chain[block] = block;
         }
     }
 
-    /* Keep the existing game entry in its original directory block. Reclaim only
-       its validated chain and retain every FAT entry belonging to other files. */
+    /* Reclaim only the old file's validated chain. Preserve every other FAT
+       entry and keep a replacement in its existing directory slot. */
     uint16_t old_fat[ROOT_BLOCK + 1];
     memcpy(old_fat, fs.fat, sizeof(old_fat));
-    if(game >= 0) {
+    if(existing >= 0 && !retire_old_data) {
         for(unsigned block = 0; block < fs.root.blk_cnt; ++block) {
-            if(owner[block] == game)
+            if(owner[block] == existing)
                 fs.fat[block] = VMU_FAT_UNALLOCATED;
         }
     }
-    for(unsigned block = 0; block < blocks; ++block)
-        fs.fat[block] = block + 1 < blocks ? block + 1 : VMU_FAT_LAST_IN_FILE;
+    for(unsigned i = 0; i < blocks; ++i)
+        fs.fat[chain[i]] = i + 1 < blocks ? chain[i + 1] : VMU_FAT_LAST_IN_FILE;
 
     vmu_dir_t *entry = &fs.directory[index];
     memset(entry, 0, sizeof(*entry));
-    entry->filetype = VMU_FILE_GAME;
+    entry->filetype = data ? VMU_FILE_DATA : VMU_FILE_GAME;
     memcpy(entry->filename, name, strlen(name));
+    entry->firstblk = chain[0];
     entry->filesize = blocks;
-    entry->hdroff = 1;
+    entry->hdroff = data ? 0 : 1;
     vmufs_dir_fill_time(entry);
 
-    /* Check the payload before publishing its metadata. The game starts at a fixed
-       address, so replacing it in place cannot be made atomic on flash. */
+    /* Verify all payload blocks before publishing metadata. Replacing a file
+       can overwrite some of its existing blocks before metadata is committed. */
     for(unsigned remaining = blocks; remaining; --remaining) {
-        unsigned block = remaining - 1;
+        unsigned i = remaining - 1;
         write_started = true;
-        if(!write_verified(&target, block, image + block * VMU_BLOCK_SIZE)) {
-            error = "Game block write or verification failed. Check the VMU before ejecting.";
+        if(!write_verified(&target, chain[i], image + i * VMU_BLOCK_SIZE)) {
+            error = "File block write or verification failed. Check the VMU before ejecting.";
             goto done;
         }
     }
@@ -443,9 +505,22 @@ bool target_install(unsigned port, unsigned slot, unsigned expected_generation, 
         goto done;
     }
 
+    if(retire_old_data) {
+        /* The directory now points at the verified replacement. Free the old
+           chain only after that entry has been published. */
+        for(unsigned block = 0; block < fs.root.blk_cnt; ++block) {
+            if(owner[block] == existing)
+                fs.fat[block] = VMU_FAT_UNALLOCATED;
+        }
+        if(!write_verified(&target, fs.root.fat_loc, fs.fat)) {
+            error = "Data file installed, but cleanup of its old FAT chain failed.";
+            goto done;
+        }
+    }
+
 done:
     free(fs.directory);
-    if(presence == TARGET_READY && !still_mounted(&target))
+    if(target.device && !still_mounted(&target))
         error = write_started ? "VMU disconnected during the write. Check the card before use."
                               : "VMU disconnected before the write.";
     if(write_started) {

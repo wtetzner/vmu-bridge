@@ -1,3 +1,5 @@
 /build/
+/vmu-bridge
+/vmu-bridge.exe
 /client/target/
 .DS_Store

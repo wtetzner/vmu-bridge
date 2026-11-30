@@ -26,7 +26,11 @@ enum {
     DISCOVERY_TAG_SIZE = 8,
     DISCOVERY_SIZE = DISCOVERY_TAG_SIZE + 8,
     REQUEST_TAG_SIZE = 4,
-    RESULT_REQUEST_SIZE = 8,
+    FILE_PROTOCOL_VERSION = 1,
+    LIST_REQUEST_SIZE = 8,
+    READ_REQUEST_SIZE = 20,
+    UPLOAD_REPLACE = 1,
+    UPLOAD_DATA = 2,
     HEADER_SIZE = 28,
     BLOCK_SIZE = 512,
     MAX_GAME_SIZE = 128 * BLOCK_SIZE,
@@ -40,7 +44,7 @@ enum {
 
 struct request {
     unsigned port, slot;
-    bool replace;
+    bool replace, data;
     uint32_t size, crc;
     char name[13];
 };
@@ -54,7 +58,7 @@ struct slot_view {
 static mutex_t io_lock = MUTEX_INITIALIZER;
 static mutex_t status_lock = MUTEX_INITIALIZER;
 static char last_status[128] = "Starting receiver";
-static uint8_t image[MAX_GAME_SIZE];
+static uint8_t image[TARGET_FILE_MAX];
 
 static void set_status(const char *message) {
     mutex_lock(&status_lock);
@@ -79,7 +83,7 @@ static uint32_t crc32(const uint8_t *data, size_t size) {
 
 static bool filename_byte(uint8_t c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ' ';
 }
 
 static const char *parse_request(const uint8_t header[HEADER_SIZE], struct request *out) {
@@ -87,14 +91,18 @@ static const char *parse_request(const uint8_t header[HEADER_SIZE], struct reque
         return "Unsupported upload protocol. Update the receiver and uploader together.";
     if(header[5] >= 4 || header[6] < 1 || header[6] > 2)
         return "Use a controller slot from A1 to D2";
-    if(header[7] & ~1)
+    if(header[7] & ~(UPLOAD_REPLACE | UPLOAD_DATA))
         return "Unsupported upload flags";
+    out->data = (header[7] & UPLOAD_DATA) != 0;
     out->size = read_be32(header + 8);
-    if(out->size < 2 * BLOCK_SIZE || out->size > MAX_GAME_SIZE || out->size % BLOCK_SIZE)
-        return "Expected 2 to 128 complete VMS blocks";
+    if(out->size % BLOCK_SIZE ||
+       (out->data ? out->size < BLOCK_SIZE || out->size > TARGET_FILE_MAX
+                  : out->size < 2 * BLOCK_SIZE || out->size > MAX_GAME_SIZE))
+        return out->data ? "Expected 1 to 254 complete VMS data blocks"
+                         : "Expected 2 to 128 complete VMS game blocks";
     out->port = header[5];
     out->slot = header[6];
-    out->replace = (header[7] & 1) != 0;
+    out->replace = (header[7] & UPLOAD_REPLACE) != 0;
     out->crc = read_be32(header + 12);
     bool ended = false;
     for(size_t i = 0; i < 12; ++i) {
@@ -106,7 +114,9 @@ static const char *parse_request(const uint8_t header[HEADER_SIZE], struct reque
         out->name[i] = (char)c;
     }
     out->name[12] = '\0';
-    if(!out->name[0] || !strcmp(out->name, ".") || !strcmp(out->name, ".."))
+    size_t name_length = strlen(out->name);
+    if(!name_length || out->name[name_length - 1] == ' ' ||
+       !strcmp(out->name, ".") || !strcmp(out->name, ".."))
         return "Invalid VMU filename";
     return NULL;
 }
@@ -181,15 +191,15 @@ static void handle_upload(int fd, const uint8_t header[HEADER_SIZE], uint64_t de
     set_status(message);
     mutex_lock(&io_lock);
     bool ok = target_install(req.port, req.slot, generation, req.name, image, req.size,
-                             req.replace, message, sizeof(message));
+                             req.replace, req.data, message, sizeof(message));
     mutex_unlock(&io_lock);
     set_status(message);
     reply(fd, ok, message);
 }
 
-static void handle_results(int fd, const uint8_t header[RESULT_REQUEST_SIZE]) {
-    if(header[4] != TARGET_RESULT_VERSION || header[7] != 0) {
-        reply(fd, false, "Unsupported result request.");
+static void handle_file_request(int fd, const uint8_t *header, bool list) {
+    if(header[4] != FILE_PROTOCOL_VERSION || header[7] != 0) {
+        reply(fd, false, "Unsupported file request.");
         return;
     }
     unsigned port = header[5], slot = header[6];
@@ -198,23 +208,45 @@ static void handle_results(int fd, const uint8_t header[RESULT_REQUEST_SIZE]) {
         return;
     }
 
-    uint8_t result[TARGET_RESULT_SIZE];
+    char name[13] = {0};
+    if(!list)
+        memcpy(name, header + 8, sizeof(name) - 1);
+
     char message[128];
+    uint8_t filename[12];
+    size_t size = 0;
     unsigned generation = target_generation(port, slot);
     mutex_lock(&io_lock);
-    bool ok = target_read_results(port, slot, generation, result, message, sizeof(message));
+    bool ok = list ? target_list_files(port, slot, generation, image, sizeof(image), &size,
+                                       message, sizeof(message))
+                   : target_read_file(port, slot, generation, name, image, &size, filename,
+                                      message, sizeof(message));
     mutex_unlock(&io_lock);
     set_status(message);
     if(!ok) {
         reply(fd, false, message);
         return;
     }
+    if(size > sizeof(image)) {
+        reply(fd, false, "VMU file response too large.");
+        return;
+    }
 
-    static const char success[] = "OK results\n";
-    uint64_t deadline = timer_ms_gettime64() + REPLY_MS;
-    if(!send_exact(fd, success, sizeof(success) - 1, deadline) ||
-       !send_exact(fd, result, sizeof(result), deadline))
-        set_status("Result transfer incomplete or timed out");
+    char status[64];
+    unsigned checksum = crc32(image, size);
+    if(list)
+        snprintf(status, sizeof(status), "OK %zu %08x\n", size, checksum);
+    else {
+        char encoded[2 * sizeof(filename) + 1];
+        for(size_t i = 0; i < sizeof(filename); ++i)
+            snprintf(encoded + 2 * i, 3, "%02x", (unsigned)filename[i]);
+        snprintf(status, sizeof(status), "OK %zu %08x %s\n", size, checksum, encoded);
+    }
+
+    uint64_t deadline = timer_ms_gettime64() + TRANSFER_MS;
+    if(!send_exact(fd, status, strlen(status), deadline) ||
+       !send_exact(fd, image, size, deadline))
+        set_status("File transfer incomplete or timed out");
 }
 
 static void handle_request(int fd) {
@@ -230,12 +262,14 @@ static void handle_request(int fd) {
         reply(fd, true, slots);
         return;
     }
-    if(!memcmp(header, "VMUR", REQUEST_TAG_SIZE)) {
-        if(!receive_exact(fd, header + REQUEST_TAG_SIZE, RESULT_REQUEST_SIZE - REQUEST_TAG_SIZE, deadline)) {
-            reply(fd, false, "Result request incomplete or timed out");
+    bool list = !memcmp(header, "VMUL", REQUEST_TAG_SIZE);
+    if(list || !memcmp(header, "VMUG", REQUEST_TAG_SIZE)) {
+        size_t request_size = list ? LIST_REQUEST_SIZE : READ_REQUEST_SIZE;
+        if(!receive_exact(fd, header + REQUEST_TAG_SIZE, request_size - REQUEST_TAG_SIZE, deadline)) {
+            reply(fd, false, "File request incomplete or timed out");
             return;
         }
-        handle_results(fd, header);
+        handle_file_request(fd, header, list);
         return;
     }
     if(!receive_exact(fd, header + REQUEST_TAG_SIZE, HEADER_SIZE - REQUEST_TAG_SIZE, deadline)) {
@@ -299,8 +333,8 @@ static void *serve(void *unused) {
         close(listener);
         return NULL;
     }
-    set_status(start_discovery(&address) ? "Ready to receive a VMS game" :
-               "LAN discovery unavailable. Use HOST to upload.");
+    set_status(start_discovery(&address) ? "Ready to transfer VMU files" :
+               "LAN discovery unavailable. Specify a host.");
 
     for(;;) {
         int client = accept(listener, NULL, NULL);

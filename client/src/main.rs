@@ -1,8 +1,10 @@
 mod discovery;
-mod results;
+mod files;
 
-use std::env;
-use std::ffi::OsString;
+use clap::builder::{NonEmptyStringValueParser, OsStringValueParser, TypedValueParser};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -11,21 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "\
-Copy a standalone VMS game to a Dreamcast VMU or collect experiment results.
-
-Usage: vmu-bridge [--host HOST] [SLOT] FILE.vms [--name NAME] [--replace] [--port PORT]
-       vmu-bridge HOST SLOT FILE.vms [--name NAME] [--replace] [--port PORT]
-       vmu-bridge --batch [--host HOST] [--replace] [--port PORT] -- NAME FILE.vms [NAME FILE.vms ...]
-       vmu-bridge pull-results [SLOT] [--host HOST] [--port PORT] [--output DIR]
-
---host     Dreamcast IPv4 address or hostname (omit for LAN discovery)
-SLOT       Controller port and VMU slot, A1 through D2 (omit to select a connected VMU)
---name     File name on the VMU (default VMUGAME, up to 12 ASCII characters)
---batch    Assign the listed games to occupied VMU slots in port and slot order
---replace  Allow replacing the installed game
---port     Discovery and transfer port (default 17421)
---output   Directory for collected results (default build/vmu-results)";
 const DEFAULT_PORT: u16 = 17421;
 const PROTOCOL_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 28;
@@ -33,28 +20,148 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 const BLOCK_SIZE: usize = 512;
 const MAX_GAME_SIZE: usize = 128 * BLOCK_SIZE;
+const MAX_FILE_SIZE: usize = 254 * BLOCK_SIZE;
 const MAX_REPLY_SIZE: usize = 512;
 const MAX_VMUS: usize = 8;
 
-#[derive(Debug)]
-struct Command {
-    host: Option<String>,
-    port: u16,
-    replace: bool,
+/// Transfer standalone games and data files to and from a Dreamcast VMU.
+#[derive(Debug, Parser)]
+#[command(arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
     transfer: Transfer,
 }
 
-#[derive(Debug)]
-enum Transfer {
-    Single { slot: Option<Slot>, game: Game },
-    Batch(Vec<Game>),
-    PullResults { slot: Option<Slot>, output: PathBuf },
+#[derive(Debug, Args)]
+struct ConnectionOptions {
+    /// Dreamcast IPv4 address or hostname. Omit to discover receivers on the LAN.
+    #[arg(long, value_name = "HOST", value_parser = NonEmptyStringValueParser::new())]
+    host: Option<String>,
+
+    /// Discovery and transfer network port.
+    #[arg(long, default_value_t = DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+    port: u16,
 }
 
-#[derive(Debug)]
-struct Game {
+#[derive(Debug, Subcommand)]
+enum Transfer {
+    /// Upload VMS games or data files.
+    #[command(
+        after_help = "Append :SLOT (A1 through D2) to select a VMU. With several files, paths without a suffix are assigned to the remaining occupied slots in order."
+    )]
+    Push {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Replace the installed game or a matching data file (default).
+        #[arg(long, overrides_with = "no_replace")]
+        replace: bool,
+
+        /// Fail if the VMU already has a game or matching data file.
+        #[arg(long, overrides_with = "replace")]
+        no_replace: bool,
+
+        /// Install as a data file.
+        #[arg(long)]
+        data: bool,
+
+        /// Override the on-card filename for a single upload.
+        #[arg(long, value_parser = parse_upload_name)]
+        name: Option<String>,
+
+        /// Local VMS files to upload.
+        #[arg(required = true, num_args = 1..=MAX_VMUS, value_name = "FILE.vms[:SLOT]",
+            value_parser = OsStringValueParser::new().try_map(FileTarget::parse))]
+        files: Vec<FileTarget>,
+    },
+    /// Download complete VMS games or data files.
+    #[command(
+        after_help = "Append :SLOT (A1 through D2) to select a VMU. With several files, paths without a suffix are assigned to the remaining occupied slots in order. Omit the output path to use the on-card filename."
+    )]
+    Pull {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// Select the on-card filename to download. Omit to download the installed game.
+        #[arg(long, value_name = "NAME", value_parser = files::parse_text_name, conflicts_with = "name_hex")]
+        name: Option<[u8; files::NAME_SIZE]>,
+
+        /// Select a file by its 12-byte on-card filename in hexadecimal.
+        #[arg(long, value_name = "HEX", value_parser = files::parse_hex_name)]
+        name_hex: Option<[u8; files::NAME_SIZE]>,
+
+        /// Local destinations for the downloaded files.
+        #[arg(num_args = 1..=MAX_VMUS, value_name = "OUTPUT.vms[:SLOT]",
+            value_parser = OsStringValueParser::new().try_map(FileTarget::parse))]
+        files: Vec<FileTarget>,
+    },
+    /// List files on a VMU.
+    List {
+        #[command(flatten)]
+        connection: ConnectionOptions,
+
+        /// VMU slot, A1 through D2. Omit for automatic selection.
+        #[arg(value_parser = |slot: &str| Slot::parse(slot.as_bytes()))]
+        slot: Option<Slot>,
+    },
+}
+
+impl Cli {
+    fn into_transfer(self) -> Result<Transfer, clap::Error> {
+        let (command, result) = match &self.transfer {
+            Transfer::Push { files, name, .. } if files.len() > 1 && name.is_some() => {
+                ("push", Err(String::from("--name requires a single upload")))
+            }
+            Transfer::Push { files, .. } => ("push", validate_unique_slots(files)),
+            Transfer::Pull { files, .. } => ("pull", validate_unique_slots(files)),
+            Transfer::List { .. } => return Ok(self.transfer),
+        };
+        result.map_err(|message| {
+            let mut parser = Self::command();
+            parser.build();
+            parser
+                .find_subcommand_mut(command)
+                .expect("command is defined")
+                .error(ErrorKind::ArgumentConflict, message)
+        })?;
+        Ok(self.transfer)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FileTarget {
     path: PathBuf,
-    name: String,
+    slot: Option<Slot>,
+}
+
+impl FileTarget {
+    fn parse(arg: OsString) -> Result<Self, &'static str> {
+        let bytes = arg.as_encoded_bytes();
+        if let [prefix @ .., b':', controller, number] = bytes {
+            let drive_relative =
+                cfg!(windows) && prefix.len() == 1 && prefix[0].is_ascii_alphabetic();
+            if !drive_relative {
+                if let Ok(slot) = Slot::parse(&[*controller, *number]) {
+                    if prefix.is_empty() {
+                        return Err("a slot suffix must follow a file path");
+                    }
+                    // The prefix ends at an ASCII colon in this same OsStr's encoding.
+                    let path = unsafe { OsStr::from_encoded_bytes_unchecked(prefix) };
+                    return Ok(Self {
+                        path: PathBuf::from(path),
+                        slot: Some(slot),
+                    });
+                }
+            }
+        }
+        if arg.is_empty() {
+            return Err("expected a nonempty file path");
+        }
+        Ok(Self {
+            path: PathBuf::from(arg),
+            slot: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,11 +171,14 @@ struct Slot {
 }
 
 impl Slot {
-    fn parse(arg: &OsString) -> Result<Self, &'static str> {
-        let target = arg.to_str().unwrap_or_default().to_ascii_uppercase();
-        let [controller @ b'A'..=b'D', number @ b'1'..=b'2'] = target.as_bytes() else {
+    fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let [controller, number @ b'1'..=b'2'] = *bytes else {
             return Err("expected a VMU slot from A1 through D2");
         };
+        let controller = controller.to_ascii_uppercase();
+        if !(b'A'..=b'D').contains(&controller) {
+            return Err("expected a VMU slot from A1 through D2");
+        }
         Ok(Self {
             controller: controller - b'A',
             number: number - b'0',
@@ -85,162 +195,75 @@ impl fmt::Display for Slot {
 fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 12
+        || name.ends_with(' ')
         || matches!(name, "." | "..")
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        || !name.bytes().all(|byte| byte == b' ' || name_byte(byte))
     {
-        return Err("expected 1–12 ASCII letters, digits, '.', '_' or '-' as the VMU name".into());
+        return Err(
+            "expected 1–12 ASCII letters, digits, spaces, '.', '_' or '-' with no trailing space as the VMU name"
+                .into(),
+        );
     }
     Ok(())
 }
 
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Command>, String> {
-    let mut args = args.into_iter().peekable();
-    let pulling_results = args.next_if(|arg| arg == "pull-results").is_some();
-    let mut positional = Vec::new();
-    let mut host = None;
-    let mut port = DEFAULT_PORT;
-    let mut name = None;
-    let mut output = None;
-    let mut batch = false;
-    let mut replace = false;
-    let mut positional_only = false;
-    while let Some(arg) = args.next() {
-        if !positional_only {
-            match arg.to_str() {
-                Some("-h" | "--help") => return Ok(None),
-                Some("--") => {
-                    positional_only = true;
-                    continue;
-                }
-                Some("--replace") if !pulling_results => {
-                    replace = true;
-                    continue;
-                }
-                Some("--batch") if !pulling_results => {
-                    batch = true;
-                    continue;
-                }
-                Some(flag) if flag.starts_with('-') => {
-                    let (key, inline) = match flag.split_once('=') {
-                        Some((key, value)) => (key, Some(OsString::from(value))),
-                        None => (flag, None),
-                    };
-                    if key == "--output" && pulling_results {
-                        let path = inline
-                            .or_else(|| args.next())
-                            .filter(|path| !path.is_empty())
-                            .ok_or("--output requires a directory")?;
-                        output = Some(PathBuf::from(path));
-                        continue;
-                    }
-                    if !matches!(key, "--host" | "--port") && (pulling_results || key != "--name") {
-                        return Err(format!("unknown option {flag}"));
-                    }
-                    let value = inline
-                        .or_else(|| args.next())
-                        .and_then(|value| value.into_string().ok())
-                        .ok_or_else(|| format!("{key} requires a text value"))?;
-                    match key {
-                        "--host" => {
-                            if value.is_empty() {
-                                return Err("--host requires a nonempty address".into());
-                            }
-                            host = Some(value);
-                        }
-                        "--port" => {
-                            port = value
-                                .parse::<u16>()
-                                .ok()
-                                .filter(|&port| port != 0)
-                                .ok_or("expected a port from 1 through 65535")?;
-                        }
-                        "--name" => {
-                            validate_name(&value)?;
-                            name = Some(value);
-                        }
-                        _ => unreachable!(),
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg);
-    }
-
-    let transfer = if pulling_results {
-        let slot = match positional.as_slice() {
-            [] => None,
-            [slot] => Some(Slot::parse(slot)?),
-            _ => return Err("expected pull-results [SLOT]".into()),
-        };
-        Transfer::PullResults {
-            slot,
-            output: output.unwrap_or_else(|| PathBuf::from("build/vmu-results")),
-        }
-    } else if batch {
-        if name.is_some() {
-            return Err("supply a filename with each VMS in batch mode".into());
-        }
-        if positional.is_empty() || positional.len() % 2 != 0 || positional.len() > 2 * MAX_VMUS {
-            return Err(format!("expected 1–{MAX_VMUS} NAME FILE.vms pairs"));
-        }
-        let mut games = Vec::with_capacity(positional.len() / 2);
-        for pair in positional.chunks_exact(2) {
-            let name = pair[0].to_str().ok_or("VMU name must be valid text")?;
-            validate_name(name)?;
-            games.push(Game {
-                name: name.to_owned(),
-                path: (&pair[1]).into(),
-            });
-        }
-        Transfer::Batch(games)
-    } else {
-        let (slot, path) = match positional.as_slice() {
-            [path] => (None, path),
-            [slot, path] => (Some(Slot::parse(slot)?), path),
-            [address, slot, path] if host.is_none() => {
-                host = Some(
-                    address
-                        .to_str()
-                        .ok_or("HOST must be valid text")?
-                        .to_owned(),
-                );
-                (Some(Slot::parse(slot)?), path)
-            }
-            _ => return Err("expected [--host HOST] [SLOT] FILE.vms".into()),
-        };
-        Transfer::Single {
-            slot,
-            game: Game {
-                path: path.into(),
-                name: name.unwrap_or_else(|| "VMUGAME".into()),
-            },
-        }
-    };
-    Ok(Some(Command {
-        host,
-        port,
-        replace,
-        transfer,
-    }))
+fn parse_upload_name(name: &str) -> Result<String, String> {
+    validate_name(name)?;
+    Ok(name.to_owned())
 }
 
-fn read_game(path: &Path) -> Result<Vec<u8>, String> {
-    let mut game = Vec::new();
+fn name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)
+}
+
+fn default_upload_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && name_byte(c as u8) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(files::NAME_SIZE)
+        .collect();
+    if validate_name(&name).is_ok() {
+        name
+    } else {
+        "VMUFILE".into()
+    }
+}
+
+fn validate_unique_slots(files: &[FileTarget]) -> Result<(), String> {
+    for (index, file) in files.iter().enumerate() {
+        if let Some(slot) = file.slot {
+            if files[..index].iter().any(|other| other.slot == Some(slot)) {
+                return Err(format!("VMU slot {slot} was specified more than once"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_upload(path: &Path, data: bool) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let (minimum, maximum, description) = if data {
+        (BLOCK_SIZE, MAX_FILE_SIZE, "data file of 1–254")
+    } else {
+        (2 * BLOCK_SIZE, MAX_GAME_SIZE, "game of 2–128")
+    };
     File::open(path)
-        .and_then(|file| file.take((MAX_GAME_SIZE + 1) as u64).read_to_end(&mut game))
+        .and_then(|file| file.take((maximum + 1) as u64).read_to_end(&mut bytes))
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    if !(2 * BLOCK_SIZE..=MAX_GAME_SIZE).contains(&game.len()) || game.len() % BLOCK_SIZE != 0 {
+    if !(minimum..=maximum).contains(&bytes.len()) || bytes.len() % BLOCK_SIZE != 0 {
         return Err(format!(
-            "{}: expected a raw VMS game of 2–128 complete 512-byte blocks",
+            "{}: expected a raw VMS {description} complete 512-byte blocks",
             path.display()
         ));
     }
-    results::stamp_install(&mut game);
-    Ok(game)
+    Ok(bytes)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -258,37 +281,44 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn request_header(slot: Slot, name: &str, replace: bool, game: &[u8]) -> [u8; HEADER_SIZE] {
+fn request_header(
+    slot: Slot,
+    name: &str,
+    replace: bool,
+    data: bool,
+    bytes: &[u8],
+) -> [u8; HEADER_SIZE] {
     let mut header = [0; HEADER_SIZE];
     header[..4].copy_from_slice(b"VMUP");
     header[4..8].copy_from_slice(&[
         PROTOCOL_VERSION,
         slot.controller,
         slot.number,
-        u8::from(replace),
+        u8::from(replace) | (u8::from(data) << 1),
     ]);
-    header[8..12].copy_from_slice(&(game.len() as u32).to_be_bytes());
-    header[12..16].copy_from_slice(&crc32(game).to_be_bytes());
+    header[8..12].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    header[12..16].copy_from_slice(&crc32(bytes).to_be_bytes());
     header[16..16 + name.len()].copy_from_slice(name.as_bytes());
     header
 }
 
 struct Selection {
     item: &'static str,
-    variable: &'static str,
+    noninteractive_message: &'static str,
     empty_message: &'static str,
 }
 
 const RECEIVER: Selection = Selection {
     item: "Dreamcast",
-    variable: "HOST",
+    noninteractive_message: "specify --host to choose a Dreamcast without a terminal",
     empty_message:
-        "no Dreamcast receivers found on the local network. Boot the updated transfer image or supply HOST explicitly.",
+        "no Dreamcast receivers found on the local network. Boot the updated transfer image or pass --host.",
 };
 
 const VMU: Selection = Selection {
     item: "VMU",
-    variable: "SLOT",
+    noninteractive_message:
+        "specify a VMU slot without a terminal, for example game.vms:A1 or list A1",
     empty_message: "no VMUs connected. Insert a VMU and retry.",
 };
 
@@ -310,10 +340,7 @@ fn choose<T: Copy + fmt::Display>(
         writeln!(output, "  {}) {choice}", index + 1)?;
     }
     if !interactive {
-        return Err(io::Error::other(format!(
-            "set {} to choose a {} without a terminal",
-            selection.variable, selection.item
-        )));
+        return Err(io::Error::other(selection.noninteractive_message));
     }
 
     let mut line = String::new();
@@ -424,11 +451,11 @@ fn query_slots(host: &str, port: u16, help: &str) -> Result<(SocketAddr, Vec<Slo
     Ok((peer, parse_slot_mask(&reply)?))
 }
 
-fn select_host(command: &Command) -> Result<String, String> {
-    match &command.host {
+fn select_host(connection: &ConnectionOptions) -> Result<String, String> {
+    match &connection.host {
         Some(host) => Ok(host.clone()),
         None => {
-            let addresses = discovery::discover(command.port)?;
+            let addresses = discovery::discover(connection.port)?;
             let address = pick(&addresses, &RECEIVER)?;
             eprintln!("Using Dreamcast at {address}");
             Ok(address.to_string())
@@ -443,90 +470,100 @@ fn connect_to_peer(peer: SocketAddr) -> Result<TcpStream, String> {
         .map_err(|error| format!("could not connect to {peer}: {error}"))
 }
 
-fn send_game(
+fn send_file(
     mut connection: TcpStream,
     slot: Slot,
     name: &str,
     replace: bool,
-    game: &[u8],
+    data: bool,
+    bytes: &[u8],
 ) -> Result<String, String> {
     connection
         .set_read_timeout(Some(TRANSFER_TIMEOUT))
         .and_then(|()| connection.set_write_timeout(Some(TRANSFER_TIMEOUT)))
         .map_err(|error| format!("configuring timeouts: {error}"))?;
     connection
-        .write_all(&request_header(slot, name, replace, game))
-        .and_then(|()| connection.write_all(game))
+        .write_all(&request_header(slot, name, replace, data, bytes))
+        .and_then(|()| connection.write_all(bytes))
         .map_err(|error| format!("sending upload: {error}"))?;
     read_reply(BufReader::new(connection))
 }
 
-fn connect_to_slot(command: &Command, slot: Option<Slot>) -> Result<(TcpStream, Slot), String> {
-    let host = select_host(command)?;
+fn connect_to_slot(
+    connection: &ConnectionOptions,
+    slot: Option<Slot>,
+) -> Result<(TcpStream, Slot), String> {
+    let host = select_host(connection)?;
     if let Some(slot) = slot {
-        return Ok((connect(&host, command.port)?, slot));
+        return Ok((connect(&host, connection.port)?, slot));
     }
     let (peer, slots) = query_slots(
         &host,
-        command.port,
-        "Boot the updated transfer image or supply SLOT explicitly.",
+        connection.port,
+        "Boot the updated transfer image or specify a VMU slot.",
     )?;
     let slot = pick(&slots, &VMU)?;
     eprintln!("Using VMU in slot {slot}");
     Ok((connect_to_peer(peer)?, slot))
 }
 
-fn execute(command: &Command) -> Result<ExitCode, String> {
-    match &command.transfer {
-        Transfer::Single { slot, game } => {
-            let bytes = read_game(&game.path)?;
-            let (connection, slot) = connect_to_slot(command, *slot)?;
-            let message = send_game(connection, slot, &game.name, command.replace, &bytes)?;
-            println!("{message}");
-            Ok(ExitCode::SUCCESS)
-        }
-        Transfer::Batch(games) => push_batch(command, games),
-        Transfer::PullResults { slot, output } => {
-            let (connection, slot) = connect_to_slot(command, *slot)?;
-            let path = results::pull(connection, slot, output)?;
-            println!("Saved VMU results to {}", path.display());
-            Ok(ExitCode::SUCCESS)
+fn assign_slots(files: &[FileTarget], occupied: &[Slot]) -> Result<Vec<Slot>, String> {
+    let reserved: Vec<_> = files.iter().filter_map(|file| file.slot).collect();
+    for slot in &reserved {
+        if !occupied.contains(slot) {
+            return Err(format!("no VMU in requested slot {slot}"));
         }
     }
-}
-
-fn push_batch(upload: &Command, games: &[Game]) -> Result<ExitCode, String> {
-    let bytes = games
-        .iter()
-        .map(|game| read_game(&game.path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let host = select_host(upload)?;
-    let (peer, slots) = query_slots(&host, upload.port, "Boot the updated transfer image.")?;
-    let total = games.len();
-    if slots.len() < total {
+    if files.len() > occupied.len() {
         return Err(format!(
-            "batch needs {total} VMU slots, but only {} are occupied",
-            slots.len()
+            "{} files need VMU slots, but only {} are occupied",
+            files.len(),
+            occupied.len()
         ));
     }
 
+    let mut available = occupied
+        .iter()
+        .copied()
+        .filter(|slot| !reserved.contains(slot));
+    files
+        .iter()
+        .map(|file| {
+            file.slot
+                .or_else(|| available.next())
+                .ok_or_else(|| "no VMU slot available for this file".into())
+        })
+        .collect()
+}
+
+fn transfer_files(
+    connection: &ConnectionOptions,
+    files: &[FileTarget],
+    mut transfer: impl FnMut(TcpStream, Slot, usize) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    if files.len() <= 1 {
+        let slot = files.first().and_then(|file| file.slot);
+        let (connection, slot) = connect_to_slot(connection, slot)?;
+        transfer(connection, slot, 0)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let host = select_host(connection)?;
+    let (peer, occupied) = query_slots(&host, connection.port, "Boot the updated transfer image.")?;
+    let slots = assign_slots(files, &occupied)?;
     let mut failed = 0;
-    for ((game, bytes), slot) in games.iter().zip(bytes).zip(slots) {
-        let path = game.path.display();
-        eprintln!("Uploading {path} to {slot} as {}", game.name);
-        let result = connect_to_peer(peer)
-            .and_then(|connection| send_game(connection, slot, &game.name, upload.replace, &bytes));
-        match result {
-            Ok(message) => println!("{message}"),
-            Err(error) => {
-                eprintln!("vmu-bridge: {path} to {slot}: {error}");
-                failed += 1;
-            }
+    for (index, (file, slot)) in files.iter().zip(slots).enumerate() {
+        let path = file.path.display();
+        eprintln!("{slot}: {path}");
+        let result = connect_to_peer(peer).and_then(|connection| transfer(connection, slot, index));
+        if let Err(error) = result {
+            eprintln!("vmu-bridge: {slot}: {path}: {error}");
+            failed += 1;
         }
     }
     println!(
         "Batch complete: {} succeeded, {failed} failed.",
-        total - failed
+        files.len() - failed
     );
     Ok(if failed == 0 {
         ExitCode::SUCCESS
@@ -535,22 +572,72 @@ fn push_batch(upload: &Command, games: &[Game]) -> Result<ExitCode, String> {
     })
 }
 
-fn main() -> ExitCode {
-    match parse_args(env::args_os().skip(1)) {
-        Ok(None) => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
+fn execute(transfer: &Transfer) -> Result<ExitCode, String> {
+    match transfer {
+        Transfer::Push {
+            connection,
+            replace,
+            no_replace,
+            data,
+            name,
+            files,
+        } => {
+            let replace = *replace || !*no_replace;
+            let images = files
+                .iter()
+                .map(|file| read_upload(&file.path, *data))
+                .collect::<Result<Vec<_>, _>>()?;
+            transfer_files(connection, files, |connection, slot, index| {
+                let derived;
+                let name = match name {
+                    Some(name) => name,
+                    None => {
+                        derived = default_upload_name(&files[index].path);
+                        &derived
+                    }
+                };
+                let message = send_file(connection, slot, name, replace, *data, &images[index])?;
+                println!("{message}");
+                Ok(())
+            })
         }
-        Ok(Some(command)) => match execute(&command) {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("vmu-bridge: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Transfer::Pull {
+            connection,
+            name,
+            name_hex,
+            files,
+        } => {
+            let name = name.or(*name_hex);
+            transfer_files(connection, files, |connection, slot, index| {
+                let output = files.get(index).map(|file| file.path.as_path());
+                let path = files::read(connection, slot, name, output)?;
+                println!("Saved {}", path.display());
+                Ok(())
+            })
+        }
+        Transfer::List { connection, slot } => {
+            let (connection, slot) = connect_to_slot(connection, *slot)?;
+            files::list(connection, slot, io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args = std::env::args_os();
+    if args.len() == 1 {
+        print!("{}", Cli::command().render_help());
+        return ExitCode::SUCCESS;
+    }
+
+    let transfer = Cli::parse_from(args)
+        .into_transfer()
+        .unwrap_or_else(|error| error.exit());
+    match execute(&transfer) {
+        Ok(status) => status,
         Err(error) => {
-            eprintln!("vmu-bridge: {error}\n\n{USAGE}");
-            ExitCode::from(2)
+            eprintln!("vmu-bridge: {error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -560,152 +647,329 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn parse(args: &[&str]) -> Result<Option<Command>, String> {
-        parse_args(args.iter().map(OsString::from))
+    fn parse(args: &[&str]) -> Result<Transfer, clap::Error> {
+        Cli::try_parse_from(std::iter::once("vmu-bridge").chain(args.iter().copied()))?
+            .into_transfer()
     }
 
     #[test]
-    fn parses_result_collection_options() {
-        let command = parse(&[
-            "pull-results",
-            "d2",
+    fn generates_root_and_subcommand_help() {
+        Cli::command().debug_assert();
+        let help = parse(&["--help"]).unwrap_err();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        for fragment in ["Usage: vmu-bridge <COMMAND>", "push", "pull", "list"] {
+            assert!(help.contains(fragment), "{help}");
+        }
+
+        for (command, argument, option) in [
+            ("push", "<FILE.vms[:SLOT]>...", "--no-replace"),
+            ("pull", "[OUTPUT.vms[:SLOT]]...", "--name-hex"),
+            ("list", "[SLOT]", "--port"),
+        ] {
+            let help = parse(&[command, "--help"]).unwrap_err();
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+            let help = help.to_string();
+            assert!(
+                help.contains(&format!("Usage: vmu-bridge {command}")),
+                "{help}"
+            );
+            assert!(help.contains(argument), "{help}");
+            assert!(help.contains(option), "{help}");
+            assert!(help.contains("--host <HOST>"), "{help}");
+        }
+    }
+
+    #[test]
+    fn parses_list_and_pull_options() {
+        let transfer = parse(&[
+            "pull",
             "--host",
             "dc.local",
             "--port=17422",
-            "--output",
-            "my results",
+            "--name",
+            "Maple Save",
+            "my save.vms:d2",
         ])
-        .unwrap()
         .unwrap();
-        assert_eq!(command.host.as_deref(), Some("dc.local"));
-        assert_eq!(command.port, 17422);
-        let Transfer::PullResults {
-            slot: Some(slot),
-            output,
-        } = command.transfer
+        let Transfer::Pull {
+            connection,
+            files,
+            name: Some(name),
+            name_hex: None,
+        } = transfer
         else {
-            panic!("expected results collection for an explicit slot");
+            panic!("expected a named pull for an explicit slot");
         };
-        assert_eq!(slot.to_string(), "D2");
-        assert_eq!(output, Path::new("my results"));
+        assert_eq!(connection.host.as_deref(), Some("dc.local"));
+        assert_eq!(connection.port, 17422);
+        assert_eq!(files[0].slot.unwrap().to_string(), "D2");
+        assert_eq!(files[0].path, Path::new("my save.vms"));
+        assert_eq!(&name, b"Maple Save\0\0");
 
-        let command = parse(&["pull-results"]).unwrap().unwrap();
-        let Transfer::PullResults { slot: None, output } = command.transfer else {
-            panic!("expected results collection using slot discovery");
+        let Transfer::Pull {
+            files,
+            name,
+            name_hex,
+            ..
+        } = parse(&["pull"]).unwrap()
+        else {
+            panic!("expected a pull with defaults");
         };
-        assert_eq!(output, Path::new("build/vmu-results"));
+        assert!(files.is_empty());
+        assert!(name.is_none());
+        assert!(name_hex.is_none());
+        assert!(matches!(
+            parse(&["pull", "--name-hex", "580000000000000000000000"]).unwrap(),
+            Transfer::Pull {
+                name: None,
+                name_hex: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["list", "A1"]).unwrap(),
+            Transfer::List {
+                slot: Some(Slot {
+                    controller: 0,
+                    number: 1
+                }),
+                ..
+            }
+        ));
         for invalid in [
-            ["pull-results", "--replace"],
-            ["pull-results", "--output"],
-            ["pull-results", "E1"],
-            ["game.vms", "--output=my-results"],
+            &["pull", "--replace"][..],
+            &["pull", "--no-replace"][..],
+            &["pull", "--output=ignored"][..],
+            &["pull", "--name-hex", "invalid"][..],
+            &[
+                "pull",
+                "--name",
+                "X",
+                "--name-hex",
+                "580000000000000000000000",
+            ][..],
+            &["list", "--name", "X"][..],
         ] {
-            assert!(parse(&invalid).is_err());
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
         }
     }
 
     #[test]
     fn exact_request_header() {
         let upload = parse(&[
+            "push",
+            "--host",
             "192.0.2.42",
-            "d2",
-            "game.vms",
+            "game.vms:d2",
             "--name",
-            "TEST-01",
-            "--replace",
+            "TEST 01",
             "--port=17422",
         ])
-        .unwrap()
         .unwrap();
-        assert_eq!(upload.port, 17422);
-        let Transfer::Single { slot, game: input } = upload.transfer else {
-            panic!("expected a single upload");
+        let Transfer::Push {
+            connection,
+            files,
+            name: Some(name),
+            replace,
+            no_replace,
+            data,
+        } = upload
+        else {
+            panic!("expected a named upload");
         };
+        assert_eq!(connection.port, 17422);
         let game: Vec<u8> = (0..1024).map(|i| i as u8).collect();
-        let expected = b"VMUP\x02\x03\x02\x01\0\0\x04\0\xb7\x0b\x4c\x26TEST-01\0\0\0\0\0";
+        let expected = b"VMUP\x02\x03\x02\x01\0\0\x04\0\xb7\x0b\x4c\x26TEST 01\0\0\0\0\0";
         assert_eq!(
-            &request_header(slot.unwrap(), &input.name, upload.replace, &game),
+            &request_header(
+                files[0].slot.unwrap(),
+                &name,
+                replace || !no_replace,
+                data,
+                &game
+            ),
             expected
         );
     }
 
     #[test]
-    fn replacement_is_opt_in() {
-        let upload = parse(&["192.0.2.42", "A1", "game.vms"]).unwrap().unwrap();
-        assert_eq!(upload.port, DEFAULT_PORT);
-        assert!(!upload.replace);
-        let Transfer::Single { slot, game } = upload.transfer else {
-            panic!("expected a single upload");
-        };
-        assert_eq!(game.name, "VMUGAME");
-        assert_eq!(
-            &request_header(slot.unwrap(), &game.name, upload.replace, &[0; 1024])[16..],
-            b"VMUGAME\0\0\0\0\0"
-        );
-    }
-
-    #[test]
-    fn host_and_slot_are_optional() {
-        let upload = parse(&["game.vms"]).unwrap().unwrap();
-        assert!(upload.host.is_none());
-        assert!(matches!(
-            upload.transfer,
-            Transfer::Single { slot: None, .. }
-        ));
-
-        let upload = parse(&["--host", "dc.local", "--", "game.vms"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(upload.host.as_deref(), Some("dc.local"));
-        assert!(matches!(
-            upload.transfer,
-            Transfer::Single { slot: None, .. }
-        ));
-
-        for (args, host) in [
-            (&["b2", "game.vms"][..], None),
-            (&["192.0.2.42", "B2", "game.vms"][..], Some("192.0.2.42")),
+    fn replacement_can_be_disabled_and_reenabled() {
+        for (flags, should_replace) in [
+            (&[][..], true),
+            (&["--no-replace"][..], false),
+            (&["--replace"][..], true),
+            (&["--no-replace", "--replace"][..], true),
+            (&["--replace", "--no-replace"][..], false),
         ] {
-            let upload = parse(args).unwrap().unwrap();
-            assert_eq!(upload.host.as_deref(), host);
-            let Transfer::Single {
-                slot: Some(slot), ..
-            } = upload.transfer
+            let mut argv = vec!["push", "game.vms:A1"];
+            argv.extend(flags);
+            let Transfer::Push {
+                files,
+                name: None,
+                replace,
+                no_replace,
+                data,
+                ..
+            } = parse(&argv).unwrap()
             else {
-                panic!("expected an explicit slot");
+                panic!("expected an upload using its filename");
             };
-            assert_eq!(slot.to_string(), "B2");
+            let file = &files[0];
+            let header = request_header(
+                file.slot.unwrap(),
+                &default_upload_name(&file.path),
+                replace || !no_replace,
+                data,
+                &[0; 1024],
+            );
+            assert_eq!(header[7], u8::from(should_replace));
+            assert_eq!(&header[16..], b"game\0\0\0\0\0\0\0\0");
         }
     }
 
     #[test]
-    fn batch_keeps_name_and_file_pairs_in_argument_order() {
+    fn host_and_slot_are_optional() {
+        for (args, host, slot) in [
+            (&["push", "game.vms"][..], None, None),
+            (
+                &["push", "--host", "dc.local", "--", "game.vms"][..],
+                Some("dc.local"),
+                None,
+            ),
+            (&["push", "game.vms:b2"][..], None, Some("B2")),
+        ] {
+            let Transfer::Push {
+                files, connection, ..
+            } = parse(args).unwrap()
+            else {
+                panic!("expected an upload");
+            };
+            assert_eq!(connection.host.as_deref(), host);
+            assert_eq!(files[0].slot.map(|slot| slot.to_string()).as_deref(), slot);
+        }
+    }
+
+    #[test]
+    fn strips_only_a_terminal_slot_suffix() {
+        for (arg, path, slot) in [
+            (r"C:\games\exp.vms:D2", r"C:\games\exp.vms", Some("D2")),
+            (r"C:\games\exp.vms", r"C:\games\exp.vms", None),
+            ("folder:name/save.vms", "folder:name/save.vms", None),
+            ("save.vms:notes", "save.vms:notes", None),
+            ("game:A1.vms", "game:A1.vms", None),
+        ] {
+            let file = FileTarget::parse(arg.into()).unwrap();
+            assert_eq!(file.path, Path::new(path));
+            assert_eq!(file.slot.map(|slot| slot.to_string()).as_deref(), slot);
+        }
+        #[cfg(windows)]
+        {
+            let file = FileTarget::parse("C:A1".into()).unwrap();
+            assert_eq!(file.path, Path::new("C:A1"));
+            assert!(file.slot.is_none());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let arg = OsString::from_vec(b"save\xff.vms:B2".to_vec());
+            let cli = Cli::try_parse_from(["vmu-bridge".into(), "push".into(), arg]).unwrap();
+            let Transfer::Push { files, .. } = cli.into_transfer().unwrap() else {
+                panic!("expected upload to preserve its non-UTF-8 filename");
+            };
+            let file = &files[0];
+            assert_eq!(file.path.as_os_str().as_encoded_bytes(), b"save\xff.vms");
+            assert_eq!(file.slot.unwrap().to_string(), "B2");
+        }
+    }
+
+    #[test]
+    fn batch_push_and_pull_reserve_explicit_slots_before_assigning_others() {
         let upload = parse(&[
-            "--batch",
+            "push",
+            "--data",
             "--",
-            "EXP0030",
-            "clock.vms",
-            "EXP0001",
-            "lcd.vms",
+            "downloads/Maple Save.vms",
+            "clock-experiment.vms:A1",
+            "third.vms",
         ])
-        .unwrap()
         .unwrap();
-        let Transfer::Batch(games) = upload.transfer else {
-            panic!("expected a batch");
+        let Transfer::Push {
+            files,
+            name: None,
+            data: true,
+            ..
+        } = upload
+        else {
+            panic!("expected a batch with derived names");
         };
-        assert_eq!(games.len(), 2);
+        assert_eq!(files.len(), 3);
+        assert_eq!(default_upload_name(&files[0].path), "Maple_Save");
+        assert_eq!(default_upload_name(&files[1].path), "clock-experi");
+        assert_eq!(files[1].path, Path::new("clock-experiment.vms"));
+
+        let occupied = parse_slot_mask("a9").unwrap();
+        let slots = assign_slots(&files, &occupied).unwrap();
         assert_eq!(
-            (games[0].name.as_str(), games[0].path.as_path()),
-            ("EXP0030", Path::new("clock.vms"))
+            slots.iter().map(Slot::to_string).collect::<Vec<_>>(),
+            ["B2", "A1", "C2"]
+        );
+        let pull = parse(&["pull", "first.vms:B2", "second.vms", "third.vms:A1"]).unwrap();
+        let Transfer::Pull { files, .. } = pull else {
+            panic!("expected a batch pull");
+        };
+        let slots = assign_slots(&files, &occupied).unwrap();
+        assert_eq!(
+            slots.iter().map(Slot::to_string).collect::<Vec<_>>(),
+            ["B2", "C2", "A1"]
         );
         assert_eq!(
-            (games[1].name.as_str(), games[1].path.as_path()),
-            ("EXP0001", Path::new("lcd.vms"))
+            assign_slots(&files, &parse_slot_mask("a1").unwrap()).unwrap_err(),
+            "no VMU in requested slot B2"
         );
-        assert!(parse(&["--batch"]).is_err());
-        assert!(parse(&["--batch", "--", "EXP0030"]).is_err());
-        assert!(parse(&["--batch", "--", "a/b", "clock.vms"]).is_err());
-        assert!(parse(&["--batch", "--name", "ignored", "--", "EXP0030", "clock.vms"]).is_err());
+        assert!(assign_slots(&files, &parse_slot_mask("09").unwrap())
+            .unwrap_err()
+            .contains("only 2 are occupied"));
+    }
+
+    #[test]
+    fn data_upload_sets_the_type_bit_and_keeps_bytes_unchanged() {
+        let upload = parse(&["push", "--data", "game.vms:A1"]).unwrap();
+        let Transfer::Push {
+            files,
+            replace,
+            no_replace,
+            data,
+            ..
+        } = upload
+        else {
+            panic!("expected an upload");
+        };
+        let file = &files[0];
+        let header = request_header(
+            file.slot.unwrap(),
+            &default_upload_name(&file.path),
+            replace || !no_replace,
+            data,
+            &[0; BLOCK_SIZE],
+        );
+        assert_eq!(&header[..12], b"VMUP\x02\x00\x01\x03\0\0\x02\0");
+
+        let path =
+            std::env::temp_dir().join(format!("vmu-bridge-upload-test-{}.vms", std::process::id()));
+        let vms: Vec<_> = (0..3 * BLOCK_SIZE)
+            .map(|offset| (offset * 17 + offset / BLOCK_SIZE) as u8)
+            .collect();
+        let mut fixture = File::options()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fixture.write_all(&vms).unwrap();
+        drop(fixture);
+        let bytes = read_upload(&path, false);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes.unwrap(), vms);
     }
 
     #[test]
@@ -754,7 +1018,7 @@ mod tests {
         assert!(choose(&slots, &VMU, false, io::empty(), io::sink())
             .unwrap_err()
             .to_string()
-            .contains("set SLOT"));
+            .contains("game.vms:A1"));
         let only_slot = parse_slot_mask("08").unwrap();
         assert_eq!(
             choose(&only_slot, &VMU, false, io::empty(), io::sink())
@@ -767,15 +1031,28 @@ mod tests {
     #[test]
     fn rejects_invalid_arguments() {
         for slot in ["A0", "A3", "E1", "AA1", "Ｄ2"] {
-            assert!(parse(&["host", slot, "game.vms"]).is_err());
+            assert!(parse(&["list", slot]).is_err());
         }
         for name in [".", "..", "A/B", "name-too-long", "mémoire"] {
-            assert!(parse(&["host", "A1", "game.vms", "--name", name]).is_err());
+            assert!(parse(&["push", "game.vms:A1", "--name", name]).is_err());
         }
         for port in ["0", "65536", "not-a-port"] {
-            assert!(parse(&["host", "A1", "game.vms", "--port", port]).is_err());
+            assert!(parse(&["push", "game.vms:A1", "--port", port]).is_err());
         }
-        assert!(parse(&["host", "A1"]).is_err());
+        for invalid in [
+            &["game.vms"][..],
+            &["push"][..],
+            &["push", ":A1"][..],
+            &["push", "game.vms", "other.vms", "--name", "MYGAME"][..],
+            &["push", "game.vms:A1", "other.vms:a1"][..],
+            &["pull", "game.vms:B2", "other.vms:b2"][..],
+            &["list", "A1", "B2"][..],
+            &["list", "--host", ""][..],
+            &["push", "1", "2", "3", "4", "5", "6", "7", "8", "9"][..],
+            &["pull", "1", "2", "3", "4", "5", "6", "7", "8", "9"][..],
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
+        }
     }
 
     #[test]
