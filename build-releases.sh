@@ -4,28 +4,26 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$root"
 
-if [[ $# != 1 ]]; then
-    echo "Usage: $0 {macos|linux|windows|dreamcast}" >&2
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $0 [macos|linux|windows]" >&2
     exit 2
 fi
 
-case "$1" in
+platform=${1:-all}
+case "$platform" in
+    all|--prepare-receiver) ;;
     macos) asset=vmu-bridge-macos-universal.tar.gz ;;
     linux) asset=vmu-bridge-linux-x86_64.tar.gz ;;
     windows) asset=vmu-bridge-windows-x86_64.zip ;;
-    dreamcast) asset=vmu-bridge-dreamcast.zip ;;
-    *) echo "Unknown release platform: $1" >&2; exit 2 ;;
+    *) echo "Unknown release platform: $platform" >&2; exit 2 ;;
 esac
 
 cargo_command=${CARGO:-cargo}
 target_dir="$root/build/release-target"
 release_dir="$root/build/release"
-mkdir -p "$release_dir"
+mkdir -p "$root/build"
 work=$(mktemp -d "$root/build/release-package.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-package="$work/package"
-mkdir -p "$package/notices"
-cp LICENSE "$package/LICENSE"
 
 copy_client_dependency_notices() {
     local metadata="$work/cargo-metadata.json"
@@ -63,9 +61,10 @@ PY
 }
 
 build_client() {
-    "$cargo_command" build --manifest-path client/Cargo.toml --target-dir "$target_dir" \
-        --locked --release --target "$1"
-    copy_client_dependency_notices "$1"
+    local target=$1 builder=${2:-$cargo_command}
+    "$builder" build --manifest-path client/Cargo.toml --target-dir "$target_dir" \
+        --locked --release --target "$target"
+    copy_client_dependency_notices "$target"
 }
 
 copy_rust_notice() {
@@ -83,7 +82,7 @@ copy_rust_notice() {
 }
 
 copy_dreamcast_notices() {
-    local revision chain newlib_root gcc_root
+    local notices=$1 revision chain newlib_root gcc_root
     local -a newlib_archives gcc_archives boot_notices
     revision=$(git -C kos rev-parse HEAD)
     chain="$root/build/kos-chain/$revision/dreamcast/utils/kos-chain"
@@ -97,18 +96,62 @@ copy_dreamcast_notices() {
         return 1
     fi
 
-    cp kos/doc/license/LICENSE.KOS "$package/notices/KallistiOS.txt"
-    cp kos/doc/license/LICENSE.BSD "$package/notices/KallistiOS-BSD.txt"
-    cp kos/AUTHORS "$package/notices/KallistiOS-authors.txt"
-    cp "${boot_notices[0]}" "$package/notices/mkdcdisc.txt"
+    cp kos/doc/license/LICENSE.KOS "$notices/KallistiOS.txt"
+    cp kos/doc/license/LICENSE.BSD "$notices/KallistiOS-BSD.txt"
+    cp kos/AUTHORS "$notices/KallistiOS-authors.txt"
+    cp "${boot_notices[0]}" "$notices/mkdcdisc.txt"
     newlib_root=$(basename "${newlib_archives[0]}" .tar.gz)
     gcc_root=$(basename "${gcc_archives[0]}" .tar.xz)
-    tar -xOf "${newlib_archives[0]}" "$newlib_root/COPYING.NEWLIB" > "$package/notices/Newlib.txt"
-    tar -xOf "${gcc_archives[0]}" "$gcc_root/COPYING3" > "$package/notices/GCC-GPL-3.0.txt"
-    tar -xOf "${gcc_archives[0]}" "$gcc_root/COPYING.RUNTIME" > "$package/notices/GCC-Runtime-Exception.txt"
+    tar -xOf "${newlib_archives[0]}" "$newlib_root/COPYING.NEWLIB" > "$notices/Newlib.txt"
+    tar -xOf "${gcc_archives[0]}" "$gcc_root/COPYING3" > "$notices/GCC-GPL-3.0.txt"
+    tar -xOf "${gcc_archives[0]}" "$gcc_root/COPYING.RUNTIME" > "$notices/GCC-Runtime-Exception.txt"
 }
 
-case "$1" in
+prepare_receiver() {
+    local destination=$1
+    "${MAKE:-make}" disc
+    mkdir -p "$destination/notices"
+    cp build/vmu-bridge.elf build/gdemu/disc.cdi "$destination/"
+    copy_dreamcast_notices "$destination/notices"
+}
+
+if [[ "$platform" == --prepare-receiver ]]; then
+    prepare_receiver "$root/build/release-receiver"
+    exit 0
+fi
+
+receiver_dir=${VMU_BRIDGE_RECEIVER_DIR:-}
+if [[ -z "$receiver_dir" ]]; then
+    receiver_dir="$work/receiver"
+    prepare_receiver "$receiver_dir"
+fi
+if [[ ! -s "$receiver_dir/disc.cdi" || ! -s "$receiver_dir/vmu-bridge.elf" ||
+      ! -d "$receiver_dir/notices" ]]; then
+    echo "Incomplete Dreamcast receiver in $receiver_dir. Expected disc.cdi, vmu-bridge.elf, and notices." >&2
+    exit 1
+fi
+
+if [[ "$platform" == all ]]; then
+    failed=()
+    for platform in macos linux windows; do
+        printf '\nBuilding %s release...\n' "$platform"
+        if ! VMU_BRIDGE_RECEIVER_DIR="$receiver_dir" "$BASH" "$root/${BASH_SOURCE[0]##*/}" "$platform"; then
+            failed+=("$platform")
+        fi
+    done
+    if (( ${#failed[@]} )); then
+        printf 'Failed release targets: %s\n' "${failed[*]}" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+package="$work/package"
+mkdir -p "$release_dir" "$package/notices"
+cp LICENSE "$receiver_dir/disc.cdi" "$receiver_dir/vmu-bridge.elf" "$package/"
+cp -R "$receiver_dir/notices/." "$package/notices/"
+
+case "$platform" in
     macos)
         build_client aarch64-apple-darwin
         build_client x86_64-apple-darwin
@@ -120,25 +163,36 @@ case "$1" in
         copy_rust_notice
         ;;
     linux)
+        # macOS's default C linker cannot link the Rust musl target's ELF objects.
+        if [[ $(uname -s) == Darwin &&
+              -z ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-} &&
+              -z ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-} &&
+              -z ${RUSTFLAGS:-} && -z ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C linker-flavor=ld.lld'
+        fi
         build_client x86_64-unknown-linux-musl
         cp "$target_dir/x86_64-unknown-linux-musl/release/vmu-bridge" "$package/vmu-bridge"
         copy_rust_notice
         ;;
     windows)
-        build_client x86_64-pc-windows-msvc
+        if [[ $(uname -s) == Darwin && -z ${CARGO:-} &&
+              -z ${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER:-} ]]; then
+            if ! command -v cross >/dev/null; then
+                echo "The Windows build on macOS needs cross and its MSVC container image." >&2
+                exit 1
+            fi
+            build_client x86_64-pc-windows-msvc cross
+        else
+            build_client x86_64-pc-windows-msvc
+        fi
         cp "$target_dir/x86_64-pc-windows-msvc/release/vmu-bridge.exe" "$package/vmu-bridge.exe"
         copy_rust_notice
-        ;;
-    dreamcast)
-        "${MAKE:-make}" disc
-        cp build/gdemu/disc.cdi "$package/disc.cdi"
-        copy_dreamcast_notices
         ;;
 esac
 
 case "$asset" in
     *.tar.gz)
-        tar -czf "$work/$asset" -C "$package" vmu-bridge LICENSE notices
+        tar -czf "$work/$asset" -C "$package" vmu-bridge vmu-bridge.elf disc.cdi LICENSE notices
         ;;
     *.zip)
         "${PYTHON:-python3}" - "$package" "$work/$asset" <<'PY'

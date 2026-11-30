@@ -8,3 +8,6 @@ publish = false
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+
+[package.metadata.cross.target.x86_64-pc-windows-msvc]
+image = "ghcr.io/cross-rs/x86_64-pc-windows-msvc-cross:local"

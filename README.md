@@ -4,66 +4,44 @@ VMU Bridge transfers standalone games and save data between your computer and
 VMUs connected to a networked Dreamcast. It includes a Dreamcast receiver and
 a Rust command-line client.
 
-Connect a Dreamcast Broadband Adapter and your computer to the same IPv4 LAN.
-Leave the receiver running on the Dreamcast and plug your VMU into a
-controller. The receiver shows its IP address and the VMUs in slots A1 through
-D2.
-
 ## Release downloads
 
-Extract the client archive for your computer. The Dreamcast package contains
-`disc.cdi` for the console.
+Extract the archive for your computer. Each archive includes the client,
+`disc.cdi` for the Dreamcast, and `vmu-bridge.elf` for loaders such as dcload-ip.
 
 | Release asset | Contents |
 | --- | --- |
 | `vmu-bridge-macos-universal.tar.gz` | `vmu-bridge` for Apple Silicon and Intel Macs |
 | `vmu-bridge-linux-x86_64.tar.gz` | `vmu-bridge` for x86-64 Linux, statically linked with musl |
 | `vmu-bridge-windows-x86_64.zip` | `vmu-bridge.exe` for x86-64 Windows |
-| `vmu-bridge-dreamcast.zip` | Bootable `disc.cdi` and third-party notices |
-
-## Build
-
-From the repository root, run:
-
-```sh
-make -j8
-```
-
-The first build needs internet access, GNU Make, Bash, Git, curl, a host C/C++
-toolchain, and Rust 1.85 or later with Cargo. The build initializes the pinned
-KallistiOS submodule, builds the SH-4 and ARM toolchains, and uses pinned
-mkdcdisc and libisofs sources to package the receiver. Later builds reuse the
-toolchains, SDK, and disc tools under `build/`. Cargo fetches the client's
-dependencies on the first build. [KallistiOS toolchain prerequisites](kos/utils/kos-chain/README.md)
-
-| Output | Use |
-| --- | --- |
-| `vmu-bridge` (`vmu-bridge.exe` on Windows) | Host command-line client in the repository root |
-| `build/gdemu/disc.cdi` | Self-boot disc image |
-| `build/vmu-bridge.elf` | Receiver for loaders such as dcload-ip |
-| `build/vmu-bridge.bin` | Unscrambled raw receiver binary |
-| `build/1ST_READ.BIN` | Scrambled binary for MIL-CD packaging |
-
-Use `make client` for the host client alone or `make disc` for the receiver and
-disc image. Run the examples from the repository root. On Windows, use
-`.\vmu-bridge.exe` in PowerShell. Run `./vmu-bridge --help` for the command
-list or `./vmu-bridge push --help` for a command's options.
 
 ## Start the receiver
 
-For GDEMU, copy `build/gdemu/disc.cdi` to the next available numbered folder
+Connect the Dreamcast Broadband Adapter and your computer to the same IPv4
+LAN. Plug your VMU into a controller.
+
+For GDEMU, copy `disc.cdi` to the next available numbered folder
 on the SD card and keep the filename `disc.cdi`. Select **VMU Bridge** in your
 menu or switch to that image with the GDEMU button.
 [GDEMU image layout](https://gdemu.wordpress.com/details/gdemu-details/)
 
-With dcload-ip, run `dc-tool-ip -t DREAMCAST_IP -x build/vmu-bridge.elf`, using
-the loader's address for `DREAMCAST_IP`. Wait until the receiver shows an IPv4
-address before using the client.
+With dcload-ip, run `dc-tool-ip -t DREAMCAST_IP -x vmu-bridge.elf` from the
+extracted archive directory, using the loader's address for `DREAMCAST_IP`.
+For a source build, use the receiver paths in [Build](#build).
+
+Leave the receiver running. It shows its IPv4 address and the VMUs in slots
+A1 through D2. Wait for the address to appear before using the client.
 
 Use a trusted LAN. A device that can reach the receiver's TCP port can read
 and write VMU files.
 
-## Upload a game or save
+## Use the client
+
+Run these examples from the directory containing the executable. On Windows,
+use `.\vmu-bridge.exe` in PowerShell. Run `./vmu-bridge --help` for the command
+list or `./vmu-bridge push --help` for a command's options.
+
+### Upload a game or save
 
 Give `push` a raw `.vms` file made of complete 512-byte blocks. Append a
 slot such as `:B2` to choose the VMU. With a single file and no slot, the
@@ -74,6 +52,11 @@ client uses the sole occupied slot or prompts you to choose one.
 ./vmu-bridge push game.vms:B2
 ./vmu-bridge push --data save.vms:A1
 ./vmu-bridge push --no-replace game.vms:B2
+```
+
+From a source checkout, you can also upload with Make.
+
+```sh
 make push VMS=game.vms SLOT=A1
 make push VMS=save.vms SLOT=A1 DATA=1
 ```
@@ -109,7 +92,7 @@ to occupied slots in A1, A2, B1, B2, C1, C2, D1, D2 order. Each path uses a
 different slot. `--no-replace` protects existing files across a push batch.
 The client reports collisions and continues with the remaining slots.
 
-## List and download files
+### List and download files
 
 ```sh
 ./vmu-bridge list A1
@@ -128,6 +111,32 @@ file order. The client checks the length and CRC and saves the complete
 VMS. Omit the destination path to save using the on-card filename with
 a `.vms` extension. Existing local files are protected from overwrites.
 
+## Build
+
+From the repository root, run:
+
+```sh
+make -j8
+```
+
+The first build needs internet access, GNU Make, Bash, Git, curl, a host C/C++
+toolchain, and Rust 1.85 or later with Cargo. The build initializes the pinned
+KallistiOS submodule, builds the SH-4 and ARM toolchains, and uses pinned
+mkdcdisc and libisofs sources to package the receiver. Later builds reuse the
+toolchains, SDK, and disc tools under `build/`. Cargo fetches the client's
+dependencies on the first build. [KallistiOS toolchain prerequisites](kos/utils/kos-chain/README.md)
+
+| Output | Use |
+| --- | --- |
+| `vmu-bridge` (`vmu-bridge.exe` on Windows) | Host command-line client in the repository root |
+| `build/gdemu/disc.cdi` | Self-boot disc image |
+| `build/vmu-bridge.elf` | Receiver for loaders such as dcload-ip |
+| `build/vmu-bridge.bin` | Unscrambled raw receiver binary |
+| `build/1ST_READ.BIN` | Scrambled binary for MIL-CD packaging |
+
+Use `make client` for the host client alone or `make disc` for the receiver and
+disc image.
+
 ## Test
 
 ```sh
@@ -142,20 +151,28 @@ VMU connected.
 
 The **Release builds** GitHub Actions workflow runs on a `v*` tag push or
 when started manually. Download its `release-assets` artifact and attach
-the four archives and `SHA256SUMS` to the GitHub release.
+the three platform archives and `SHA256SUMS` to the GitHub release.
 
-To build one archive locally, run `bash build-releases.sh macos` from the
-repository root. The script accepts `macos`, `linux`, `windows`, or
-`dreamcast` and writes the archive under `build/release/`.
+Run `./build-releases.sh` to build the Dreamcast receiver once and bundle it
+with all three clients under `build/release/`. The script attempts every
+client build and reports any failures at the end. To build one archive, pass
+`macos`, `linux`, or `windows`, for example `./build-releases.sh macos`.
+CI builds the receiver on Linux and shares it with the client build jobs.
 
 Client packages require the corresponding Rust target and the `rust-docs`
 component for the library notices. The release script includes notices from
 the locked Cargo dependencies. macOS requires both Apple Rust targets
-and `lipo`. The Linux package uses `x86_64-unknown-linux-musl`. The Windows
-package uses `x86_64-pc-windows-msvc` and the MSVC linker. The Dreamcast
-package runs `make disc` with the pinned KallistiOS toolchain and retains
-the notices from the toolchain and boot template. Release packaging uses
-Python 3.
+and `lipo`. The Linux package uses `x86_64-unknown-linux-musl` and defaults
+to Rust's bundled linker on macOS. The Windows client uses
+`x86_64-pc-windows-msvc`. On macOS, it builds with `cross` and the local
+`ghcr.io/cross-rs/x86_64-pc-windows-msvc-cross:local` image, which provides
+the MSVC linker and Windows SDK. Set
+`CROSS_TARGET_X86_64_PC_WINDOWS_MSVC_IMAGE` to use an existing image with
+another tag or ID. Native Windows CI uses its installed MSVC toolchain.
+
+The receiver build runs `make disc` with the pinned KallistiOS toolchain.
+Each archive includes the receiver and client license notices. Release
+packaging uses Python 3.
 
 ## License
 
