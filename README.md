@@ -149,3 +149,10 @@ make check
 The host tests cover discovery, slot selection, argument parsing, request and
 response handling, and result validation. They run without a Dreamcast or
 VMU connected.
+
+## License
+
+Copyright 2026 Walter Tetzner. VMU Bridge is licensed under the
+[Apache License, Version 2.0](LICENSE).
+
+See the [KallistiOS license information](kos/doc/LICENSE.md) for the SDK.
